@@ -16924,6 +16924,7 @@ fs::path session_save_dir(const fs::path& data_dir, const std::string& title_key
     const retcomm::InstalledRomhack* r = retcomm::find_romhack(list, base);
     if (r && r->tour) {
         args.exploration_tour = true;
+        args.prepare_tour = r->prepare_locally && r->error.empty();
         if (r->source_rom && r->error.empty()) {
             args.tour_source_name = r->source_rom->name;
             if (args.tour_source_rom.empty()) {

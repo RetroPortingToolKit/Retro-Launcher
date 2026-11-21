@@ -81,6 +81,7 @@ struct PlayArgs {
     PlayPrefs prefs;
     fs::path data_dir;
     bool exploration_tour = false;
+    bool prepare_tour = false;
     fs::path tour_source_rom;
     std::string tour_source_name;
     // How the frame is scaled to the window (hub_core_settings.hpp,

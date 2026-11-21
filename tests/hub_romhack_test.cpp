@@ -65,6 +65,7 @@ void test_tours(const fs::path& dir) {
     };
     install(title, "tour.recovered", source_toml("tour.recovered", std::string(64, 'a')), false);
     install(title, "tour.bad-source", source_toml("tour.bad-source", "not-a-hash"), false);
+    install(title, "tour.retail", "[base]\nid = \"tour.retail\"\nkind = \"tour\"\nprepare = \"local\"\n", false);
     const auto without_tool = scan_romhacks(title);
     const auto* missing_tool = find_romhack(without_tool, "tour.recovered");
     check(missing_tool && !missing_tool->error.empty(), "a source tour needs its preparation tool");
@@ -83,6 +84,9 @@ void test_tours(const fs::path& dir) {
           recovered->error.empty(), "a source tour needs no bundled ROM, patch or per-tour delta");
     const auto* bad_source = find_romhack(entries, "tour.bad-source");
     check(bad_source && !bad_source->error.empty(), "a source tour must declare the ROM hash");
+    const auto* retail = find_romhack(entries, "tour.retail");
+    check(retail && retail->prepare_locally && !retail->source_rom && retail->error.empty(),
+          "a retail tour can be prepared without another source ROM");
 }
 
 void test_scan(const fs::path& dir) {
