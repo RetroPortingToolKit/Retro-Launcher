@@ -118,23 +118,25 @@ bool PlaySession::start(const PlayArgs& args, const fs::path& runner, const fs::
     osd_.set_fps_visible(prefs_.show_fps);
     picture_.set_style(args.picture);
     fs::path actual_save_dir = save_dir;
+    const char* content = args.exploration_tour ? "tour" : "campaign mod";
     if (!args.tour_source_name.empty() && args.tour_source_rom.empty()) {
-        if (error) *error = "Choose " + args.tour_source_name + " in Mods to launch this tour.";
+        if (error) *error = "Choose " + args.tour_source_name + " in Mods to launch this " + content + ".";
         return false;
     }
-    if (args.exploration_tour) {
+    if (args.exploration_tour || args.prepare_base) {
         std::error_code ec;
         const fs::path temporary = fs::temp_directory_path(ec);
         if (!ec) {
             const fs::path candidate = temporary /
-                ("retro-tour-" + std::to_string(SDL_GetPerformanceCounter()));
-            if (fs::create_directory(candidate, ec)) tour_saves_ = candidate;
+                ((args.exploration_tour ? "retro-tour-" : "retro-source-mod-") +
+                 std::to_string(SDL_GetPerformanceCounter()));
+            if (fs::create_directory(candidate, ec)) base_workspace_ = candidate;
         }
-        if (tour_saves_.empty()) {
-            if (error) *error = "Could not create a temporary save directory for the tour.";
+        if (base_workspace_.empty()) {
+            if (error) *error = std::string("Could not create a temporary directory for the ") + content + ".";
             return false;
         }
-        actual_save_dir = tour_saves_;
+        if (args.exploration_tour) actual_save_dir = base_workspace_;
     }
     // A title's save states live with its saves: <save_dir>/states/slotNN.rstate.
     states_dir_ = actual_save_dir / "states";
@@ -147,16 +149,16 @@ bool PlaySession::start(const PlayArgs& args, const fs::path& runner, const fs::
     // generic core every packaged title shares.
     const fs::path& owner = args.package.empty() ? args.core : args.package;
     spec.title_dir = args.title_dir.empty() ? owner.parent_path() : args.title_dir;
-    if (args.exploration_tour && args.prepare_tour) {
+    if (args.prepare_base) {
         const auto tool = retcomm::tour_preparation_tool(spec.title_dir);
-        const auto prepared = tour_saves_ / "title";
+        const auto prepared = base_workspace_ / "title";
         corelink::SpawnSpec prep;
-        prep.log = tour_saves_ / "prepare.log";
+        prep.log = base_workspace_ / "prepare.log";
         prep.args = {corelink::path_utf8(tool),
                      "--stock", args.rom, "--prepare-session", corelink::path_utf8(prepared),
                      "--title-package", corelink::path_utf8(spec.title_dir),
                      "--startup-deltas", corelink::path_utf8(tool.parent_path()),
-                     "--tour", args.options.at(retcomm::kRomhackOption)};
+                     args.exploration_tour ? "--tour" : "--campaign", args.options.at(retcomm::kRomhackOption)};
         if (!args.tour_source_name.empty()) {
             prep.args.insert(prep.args.end(), {"--source-rom", corelink::path_utf8(args.tour_source_rom)});
         }
@@ -165,7 +167,7 @@ bool PlaySession::start(const PlayArgs& args, const fs::path& runner, const fs::
         if (!code || *code != 0) {
             const auto lines = tail_lines(prep.log, 1);
             if (problem.empty() && !lines.empty()) problem = lines.front();
-            if (error) *error = "Could not prepare the tour. " + problem;
+            if (error) *error = std::string("Could not prepare the ") + content + ". " + problem;
             shutdown();
             return false;
         }
@@ -1180,12 +1182,12 @@ void PlaySession::shutdown() {
                 static_cast<unsigned long long>(gpu_stats.releases),
                 static_cast<unsigned long long>(gpu_stats.refused));
     if (link_.state() != corelink::LinkState::Idle) link_.stop();
-    if (!tour_saves_.empty()) {
+    if (!base_workspace_.empty()) {
         std::error_code ec;
-        fs::remove_all(tour_saves_, ec);
+        fs::remove_all(base_workspace_, ec);
         if (ec)
             SDL_Log("retro-hub: could not remove tour data: %s", ec.message().c_str());
-        tour_saves_.clear();
+        base_workspace_.clear();
     }
     if (audio_) {
         SDL_DestroyAudioStream(audio_);

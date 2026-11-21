@@ -41,6 +41,8 @@ struct InstalledRomhack {
     bool saves_shared = false;
     // A tour is exposed through Mods and gets a fresh save directory per play.
     bool tour = false;
+    // A source-backed campaign mod uses the ordinary campaign save directory.
+    bool campaign = false;
     bool prepare_locally = false;
     std::string source;
     std::optional<TourSourceRom> source_rom;

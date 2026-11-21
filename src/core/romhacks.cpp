@@ -58,7 +58,10 @@ InstalledRomhack read_base(const fs::path& dir) {
             else if (key == "version") r.version = val;
             else if (key == "title") r.title = val;
             else if (key == "saves") r.saves_shared = val == "shared-with-stock";
-            else if (key == "kind") r.tour = val == "tour";
+            else if (key == "kind") {
+                r.tour = val == "tour";
+                r.campaign = val == "campaign";
+            }
             else if (key == "prepare") r.prepare_locally = val == "local";
             else if (key == "source" && val.rfind("https://github.com/", 0) == 0) r.source = val;
         } else if (section == "delta" && key == "file") {
@@ -89,16 +92,18 @@ InstalledRomhack read_base(const fs::path& dir) {
         r.error = "'" + r.id + "' is not a package id";
     } else if (r.tour && r.saves_shared) {
         r.error = "A tour cannot share campaign saves.";
+    } else if (r.campaign && (!r.saves_shared || !r.source_rom)) {
+        r.error = "A source-backed campaign mod requires a source ROM and compatible campaign saves.";
     } else if (r.prepare_locally) {
         std::error_code ec;
-        if (!r.tour) {
-            r.error = "Only exploration tours can be prepared locally.";
+        if (!r.tour && !r.campaign) {
+            r.error = "Only exploration tours and source-backed campaign mods can be prepared locally.";
         } else if (r.source_rom && (r.source_rom->name.empty() || r.source_rom->bytes == 0 ||
                    r.source_rom->sha256.size() != 64 ||
                    r.source_rom->sha256.find_first_not_of("0123456789abcdef") != std::string::npos)) {
-            r.error = "The tour's source ROM information is incomplete.";
+            r.error = "The source ROM information is incomplete.";
         } else if (!fs::is_regular_file(tour_preparation_tool(dir.parent_path().parent_path()), ec)) {
-            r.error = "The tour preparation tool is missing.";
+            r.error = "The local preparation tool is missing.";
         }
     } else if (r.tour && (patch.empty() || !fs::is_regular_file(dir / patch))) {
         r.error = "The installed tour patch is missing.";

@@ -82,7 +82,7 @@ struct PlayArgs {
     PlayPrefs prefs;
     fs::path data_dir;
     bool exploration_tour = false;
-    bool prepare_tour = false;
+    bool prepare_base = false;
     fs::path tour_source_rom;
     std::string tour_source_name;
     // How the frame is scaled to the window (hub_core_settings.hpp,
@@ -165,7 +165,7 @@ private:
 
     corelink::CoreLink link_;
     PlayArgs args_;
-    fs::path tour_saves_;
+    fs::path base_workspace_;
     std::uint32_t presentation_width_ = 0, presentation_height_ = 0;
     bool menu_open_ = false;
     bool menu_focus_ = false; // the menu just opened: put the nav ring on it

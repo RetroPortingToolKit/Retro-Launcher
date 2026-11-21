@@ -16914,6 +16914,17 @@ void take_tour_rom_pick(DirectHome& h) {
     set_direct_status(h, rom.name + " is ready.", false);
 }
 
+void draw_source_rom(DirectHome& h, const retcomm::TourSourceRom& rom) {
+    namespace ov = retcomm::hub::overlay;
+    auto [saved, added] = h.tour_sources.try_emplace(rom.sha256);
+    if (added) saved->second = retcomm::hub::remembered_rom(tour_source_state(h.tour_state_dir, rom));
+    const std::string label = saved->second.empty()
+        ? rom.name + " required"
+        : rom.name + " · " + retro::corelink::path_utf8(saved->second.filename());
+    ov::muted(label.c_str());
+    if (ImGui::Button(saved->second.empty() ? "Choose ROM" : "Change ROM")) begin_tour_rom_pick(h, rom);
+}
+
 // The base this title is set to play (its system.romhack option, platform layer
 // then title layer, as a session is given them), and that base's save dir.
 std::string direct_base_id(const DirectHome& h, const HubModel& hub) {
@@ -16931,9 +16942,9 @@ fs::path session_save_dir(const fs::path& data_dir, const std::string& title_key
     if (base.empty()) return data_dir / "saves" / title_key;
     const auto list = retcomm::scan_romhacks(title_dir);
     const retcomm::InstalledRomhack* r = retcomm::find_romhack(list, base);
-    if (r && r->tour) {
-        args.exploration_tour = true;
-        args.prepare_tour = r->prepare_locally && r->error.empty();
+    if (r && (r->tour || r->campaign)) {
+        args.exploration_tour = r->tour;
+        args.prepare_base = r->prepare_locally && r->error.empty();
         if (r->source_rom && r->error.empty()) {
             args.tour_source_name = r->source_rom->name;
             if (args.tour_source_rom.empty()) {
@@ -16941,7 +16952,7 @@ fs::path session_save_dir(const fs::path& data_dir, const std::string& title_key
                     tour_source_state(data_dir, *r->source_rom));
             }
         }
-        return {};
+        if (r->tour) return {};
     }
     return retcomm::base_save_dir(data_dir, title_key, base, r && r->saves_shared);
 }
@@ -18251,26 +18262,48 @@ DirectAction draw_direct_overlay(DirectHome& h, HubModel& hub, const Theme& th, 
                     ImGui::PopID();
                 }
                 ImGui::EndChild();
-                if (const auto* tour = enabled_tour(h); tour && tour->source_rom) {
-                    const auto& rom = *tour->source_rom;
-                    auto [saved, added] = h.tour_sources.try_emplace(rom.sha256);
-                    if (added) saved->second = retcomm::hub::remembered_rom(
-                        tour_source_state(h.tour_state_dir, rom));
-                    const std::string label = saved->second.empty()
-                        ? rom.name + " required"
-                        : rom.name + " · " + retro::corelink::path_utf8(saved->second.filename());
-                    ov::muted(label.c_str());
-                    if (ImGui::Button(saved->second.empty() ? "Choose ROM" : "Change ROM"))
-                        begin_tour_rom_pick(h, rom);
-                }
+                if (const auto* tour = enabled_tour(h); tour && tour->source_rom)
+                    draw_source_rom(h, *tour->source_rom);
                 ImGui::BeginDisabled(!enabled_tour(h) || h.d.args.rom.empty());
                 if (ov::action_button("Launch Tour", true, 0.f)) act = DirectAction::Play;
                 ImGui::EndDisabled();
-                if (h.status_bad && !h.status.empty()) ov::banner(h.status.c_str());
                 ImGui::Separator();
             }
+            std::string campaign_base = direct_base_id(h, hub);
+            if (std::any_of(h.romhacks.begin(), h.romhacks.end(),
+                            [](const auto& base) { return base.campaign; })) {
+                overlay_group_label("Campaign mods");
+                for (const auto& base : h.romhacks) {
+                    if (!base.campaign) continue;
+                    ImGui::PushID(base.id.c_str());
+                    bool selected = campaign_base == base.id;
+                    ImGui::BeginDisabled(!base.error.empty() && !selected);
+                    if (ImGui::Checkbox(base.title.c_str(), &selected)) {
+                        auto options = retcomm::hub::load_core_options(hub.paths.data_dir, h.platform, h.title_key);
+                        options[retcomm::kRomhackOption] = selected ? base.id : std::string();
+                        std::string error;
+                        if (retcomm::hub::save_core_options(hub.paths.data_dir, h.platform, h.title_key, options, &error)) {
+                            campaign_base = options[retcomm::kRomhackOption];
+                            h.status.clear();
+                        } else {
+                            set_direct_status(h, error, true);
+                        }
+                    }
+                    ImGui::EndDisabled();
+                    if (!base.error.empty()) ov::muted(base.error.c_str());
+                    if (!base.source.empty()) {
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Source") && !SDL_OpenURL(base.source.c_str()))
+                            set_direct_status(h, SDL_GetError(), true);
+                    }
+                    if (campaign_base == base.id && base.source_rom) draw_source_rom(h, *base.source_rom);
+                    ImGui::PopID();
+                }
+                ImGui::Separator();
+            }
+            if (h.status_bad && !h.status.empty()) ov::banner(h.status.c_str());
             const auto* b = enabled_tour(h);
-            if (!b) b = retcomm::find_romhack(h.romhacks, direct_base_id(h, hub));
+            if (!b) b = retcomm::find_romhack(h.romhacks, campaign_base);
             g_mods_page_base = b ? std::optional<retcomm::InstalledRomhack>(*b) : std::nullopt;
             draw_shell_mods(hub, th, m);
             g_mods_page_base.reset();
