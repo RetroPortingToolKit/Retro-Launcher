@@ -187,6 +187,7 @@ bool PlaySession::start(const PlayArgs& args, const fs::path& runner, const fs::
     spec.gpu_capabilities = gpu_frames_.capabilities();
     spec.cpu_pixel_pairs = Picture::supports_pixel_pairs();
     spec.save_dir = actual_save_dir;
+    spec.load_state = args.review_entry_state;
     const RunnerFeatures features = args.gl || args.record_gameplay_diagnostics
         ? runner_features(runner) : RunnerFeatures{};
     spec.gl = args.gl && features.gl;

@@ -18799,6 +18799,12 @@ int run_direct_play(SDL_Window* window, UiScale& ui, const DirectPlay& d, const 
                                : packaged               ? d.args.package.parent_path()
                                                         : d.args.core.parent_path();
     const fs::path saves = session_save_dir(hub.paths.data_dir, stem, title_dir, args);
+    DirectReview review;
+    if (!review.dir.empty()) {
+        const fs::path entry_state = review.dir / "entry.state";
+        std::error_code ec;
+        if (fs::is_regular_file(entry_state, ec)) args.review_entry_state = entry_state;
+    }
     std::string err;
     limit_transfer_paks(args, rr);
     if (!play.start(args, runner, session, saves, &err)) {
@@ -18812,7 +18818,6 @@ int run_direct_play(SDL_Window* window, UiScale& ui, const DirectPlay& d, const 
                  d.args.core.string().c_str(), packaged ? " with package " : "",
                  packaged ? d.args.package.string().c_str() : "", session.string().c_str(),
                  saves.string().c_str());
-    DirectReview review;
     bool running = true;
     while (running && !play.finished()) {
         hub_sync_open_gamepads();
