@@ -66,6 +66,13 @@ void test_tours(const fs::path& dir) {
     install(title, "tour.recovered", source_toml("tour.recovered", std::string(64, 'a')), false);
     install(title, "tour.bad-source", source_toml("tour.bad-source", "not-a-hash"), false);
     install(title, "tour.retail", "[base]\nid = \"tour.retail\"\nkind = \"tour\"\nprepare = \"local\"\n", false);
+    const std::string campaign = "[base]\nid = \"campaign.source\"\nkind = \"campaign\"\n"
+                                 "saves = \"shared-with-stock\"\n[source-rom]\n"
+                                 "name = \"Campaign ROM\"\nsha256 = \"" + std::string(64, 'b') +
+                                 "\"\nbytes = 33554432\n";
+    install(title, "campaign.source", campaign, false);
+    install(title, "campaign.no-source", "[base]\nid = \"campaign.no-source\"\nkind = \"campaign\"\n"
+                                         "saves = \"shared-with-stock\"\n", false);
     const auto without_tool = scan_romhacks(title);
     const auto* missing_tool = find_romhack(without_tool, "tour.recovered");
     check(missing_tool && !missing_tool->error.empty(), "a source tour needs its preparation tool");
@@ -87,6 +94,11 @@ void test_tours(const fs::path& dir) {
     const auto* retail = find_romhack(entries, "tour.retail");
     check(retail && retail->prepare_locally && !retail->source_rom && retail->error.empty(),
           "a retail tour can be prepared without another source ROM");
+    const auto* addon = find_romhack(entries, "campaign.source");
+    check(addon && addon->campaign && !addon->tour && addon->prepare_locally && addon->saves_shared &&
+          addon->source_rom && addon->error.empty(), "a local campaign mod shares the native save directory");
+    const auto* no_source = find_romhack(entries, "campaign.no-source");
+    check(no_source && !no_source->error.empty(), "the campaign mod declares a source ROM");
 }
 
 void test_scan(const fs::path& dir) {
