@@ -58,6 +58,17 @@ void test_tours(const fs::path& dir) {
     write(title / "romhacks" / "tour.ready" / "patch.bps", "test");
     install(title, "tour.shared", tour("tour.shared", "shared-with-stock"));
     install(title, "tour.incomplete", tour("tour.incomplete", "separate"));
+    const auto source_toml = [](const std::string& id, const std::string& sha) {
+        return "[base]\nid = \"" + id + "\"\ntitle = \"Recovered Area\"\nkind = \"tour\"\n"
+               "saves = \"separate\"\n[source-rom]\nname = \"Development ROM\"\nsha256 = \"" +
+               sha + "\"\nbytes = 33554432\n";
+    };
+    install(title, "tour.recovered", source_toml("tour.recovered", std::string(64, 'a')), false);
+    install(title, "tour.bad-source", source_toml("tour.bad-source", "not-a-hash"), false);
+    const auto without_tool = scan_romhacks(title);
+    const auto* missing_tool = find_romhack(without_tool, "tour.recovered");
+    check(missing_tool && !missing_tool->error.empty(), "a source tour needs its preparation tool");
+    write(tour_preparation_tool(title), "test");
     const auto entries = scan_romhacks(title);
     const auto* ready = find_romhack(entries, "tour.ready");
     check(ready && ready->tour && ready->error.empty() &&
@@ -67,6 +78,11 @@ void test_tours(const fs::path& dir) {
     const auto* incomplete = find_romhack(entries, "tour.incomplete");
     check(incomplete && incomplete->tour && !incomplete->error.empty(),
           "tour with a missing patch cannot be enabled");
+    const auto* recovered = find_romhack(entries, "tour.recovered");
+    check(recovered && recovered->source_rom && recovered->source_rom->bytes == 33554432 &&
+          recovered->error.empty(), "a source tour needs no bundled ROM, patch or per-tour delta");
+    const auto* bad_source = find_romhack(entries, "tour.bad-source");
+    check(bad_source && !bad_source->error.empty(), "a source tour must declare the ROM hash");
 }
 
 void test_scan(const fs::path& dir) {
