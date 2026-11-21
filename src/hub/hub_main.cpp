@@ -10349,6 +10349,7 @@ struct DirectPlay {
     // Title-app mode (src/hub/hub_title.hpp, docs/RELEASES.md): this hub is
     // one title's app. Every path below is absolute.
     bool title_mode = false;
+    bool force_direct = false;
     fs::path title_arg;       // --title (title.json or its directory)
     fs::path runner;          // --runner
     fs::path hub;             // --hub
@@ -10412,6 +10413,7 @@ DirectPlay parse_direct_play(const std::vector<std::string>& argv, const fs::pat
         else if (a == "--runner" && has_val) d.runner = abs(argv[++i]);
         else if (a == "--hub" && has_val) d.hub = abs(argv[++i]);
         else if (a == "--check-title") d.check_title = true;
+        else if (a == "--direct") d.force_direct = true;
         else if (a == "--no-gl") d.args.gl = false;
         else if (a == "--boot") d.boot = true;
         else if (a == "--opt" && has_val) {
@@ -18903,7 +18905,7 @@ int main(int argc, char** argv) {
     // core is still that title's app); Direct mode is only a hub with no title.
     fs::path title_json;
     if (!direct.title_arg.empty()) title_json = direct.title_arg;
-    else title_json = retcomm::hub::find_bundled_title(self_dir);
+    else if (!direct.force_direct) title_json = retcomm::hub::find_bundled_title(self_dir);
     if (!title_json.empty()) {
         direct.active = false;
         // --hub and --check-title only look; the window's launch creates the
