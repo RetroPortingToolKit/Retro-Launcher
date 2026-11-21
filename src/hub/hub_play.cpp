@@ -157,17 +157,19 @@ bool PlaySession::start(const PlayArgs& args, const fs::path& runner, const fs::
     // generic core every packaged title shares.
     const fs::path& owner = args.package.empty() ? args.core : args.package;
     spec.title_dir = args.title_dir.empty() ? owner.parent_path() : args.title_dir;
-    if (args.exploration_tour && !args.tour_source_name.empty()) {
+    if (args.exploration_tour && args.prepare_tour) {
         const auto tool = retcomm::tour_preparation_tool(spec.title_dir);
         const auto prepared = tour_saves_ / "title";
         corelink::SpawnSpec prep;
         prep.log = tour_saves_ / "prepare.log";
         prep.args = {corelink::path_utf8(tool),
-                     "--source-rom", corelink::path_utf8(args.tour_source_rom),
                      "--stock", args.rom, "--prepare-session", corelink::path_utf8(prepared),
                      "--title-package", corelink::path_utf8(spec.title_dir),
                      "--startup-deltas", corelink::path_utf8(tool.parent_path()),
                      "--tour", args.options.at(retcomm::kRomhackOption)};
+        if (!args.tour_source_name.empty()) {
+            prep.args.insert(prep.args.end(), {"--source-rom", corelink::path_utf8(args.tour_source_rom)});
+        }
         std::string problem;
         const auto code = corelink::run_to_completion(prep, -1, &problem);
         if (!code || *code != 0) {

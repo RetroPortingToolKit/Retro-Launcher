@@ -41,6 +41,7 @@ struct InstalledRomhack {
     bool saves_shared = false;
     // A tour is exposed through Mods and gets a fresh save directory per play.
     bool tour = false;
+    bool prepare_locally = false;
     std::string source;
     std::optional<TourSourceRom> source_rom;
     fs::path dir;
