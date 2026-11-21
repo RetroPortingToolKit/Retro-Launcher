@@ -6,6 +6,7 @@
 #include "hub/hub_touch.hpp"
 #if defined(RETCOMM_HUB_HAVE_PLAY)
 #include "hub/hub_play.hpp"
+#include "hub/hub_review_tcp.hpp"
 #include "hub/hub_title.hpp"
 #include "hub/hub_vru.hpp"
 #include "hub/hub_vru_mic.hpp"
@@ -97,6 +98,8 @@ constexpr bool kLocalBuild = true;
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
+#include <charconv>
+#include <sstream>
 #include <cerrno>
 #include <filesystem>
 #include <map>
@@ -18714,10 +18717,15 @@ int run_direct_home(SDL_Window* window, UiScale& ui, const Theme& th, const Dire
 // Ordinary sessions have no review directory and perform no file polling.
 struct DirectReview {
     fs::path dir;
+    retcomm::hub::ReviewTcp tcp;
+    rcore_pad step_pad{};
+    std::uint64_t step_target = 0;
     std::uint64_t pause_on_field = 0;
     std::uint64_t next_poll = 0;
     std::uint64_t sequence = 0;
     bool started = false;
+    bool tcp_enabled = false;
+    bool tcp_failed = false;
 
     DirectReview() {
         if (const char* value = std::getenv("RETCOMM_TOUR_REVIEW_DIR"); value && *value) {
@@ -18726,15 +18734,93 @@ struct DirectReview {
             if (candidate.is_absolute() && (setup >> pause_on_field) && pause_on_field)
                 dir = candidate;
         }
+        if (const char* value = std::getenv("RETCOMM_TOUR_REVIEW_TCP_PORT")) {
+            unsigned requested = 0;
+            const char* end = value + std::strlen(value);
+            const auto [parsed, error] = std::from_chars(value, end, requested);
+            if (error == std::errc{} && parsed == end && requested <= 65535) {
+                if (const auto port = tcp.listen(static_cast<std::uint16_t>(requested))) {
+                    tcp_enabled = true;
+                    if (dir.empty()) pause_on_field = 1;
+                    std::fprintf(stderr, "retro-hub: game control listening on 127.0.0.1:%u\n",
+                                 static_cast<unsigned>(*port));
+                    if (!dir.empty()) std::ofstream(dir / "tcp-port") << *port << '\n';
+                }
+            }
+            tcp_failed = !tcp_enabled;
+            if (tcp_failed) std::fprintf(stderr, "retro-hub: cannot start local game control\n");
+        }
+    }
+
+    void tcp_response(const retcomm::hub::PlaySession& play, bool ok, const std::string& payload = {}) {
+        tcp.reply((ok ? "ok " : "error ") + std::to_string(play.review_field()) + ' ' +
+                  std::to_string(payload.size()) + '\n' + payload);
+    }
+
+    void service_tcp(retcomm::hub::PlaySession& play) {
+        tcp.poll();
+        if (!tcp.connected()) {
+            step_target = 0;
+            return;
+        }
+        if (step_target) {
+            if (!play.review_ready() || !play.review_paused()) {
+                tcp_response(play, false, "game is not paused and ready");
+            } else if (play.review_field() >= step_target) {
+                tcp_response(play, true);
+            } else {
+                if (play.review_granted() < step_target) play.review_grant(step_pad);
+                return;
+            }
+            step_target = 0;
+        }
+        auto request = tcp.request();
+        if (!request) return;
+        std::istringstream fields(*request);
+        std::string operation, extra;
+        fields >> operation;
+        if (operation == "status" && !(fields >> extra)) {
+            const char* status = started && play.review_ready() ?
+                (play.review_paused() ? "paused" : "playing") : "loading";
+            tcp_response(play, true, status);
+        } else if (!started || !play.review_ready()) {
+            tcp_response(play, false, "game is not ready");
+        } else if (operation == "capture" && !(fields >> extra)) {
+            const auto image = play.review_picture();
+            if (image.empty()) tcp_response(play, false, "no picture");
+            else tcp_response(play, true, image);
+        } else if (operation == "step") {
+            unsigned count = 0, buttons = 0;
+            std::array<int, 4> axes{};
+            if (!(fields >> count >> buttons >> axes[0] >> axes[1] >> axes[2] >> axes[3]) ||
+                (fields >> extra) || count < 1 || count > 10000 || buttons > 0xffff ||
+                std::any_of(axes.begin(), axes.end(), [](int v) { return v < -32768 || v > 32767; })) {
+                tcp_response(play, false, "usage: step frames buttons lx ly rx ry");
+            } else if (!play.review_paused()) {
+                tcp_response(play, false, "pause the game first");
+            } else {
+                step_pad = {};
+                step_pad.struct_size = sizeof(rcore_pad);
+                step_pad.connected = 1;
+                step_pad.buttons = buttons;
+                for (std::size_t i = 0; i < axes.size(); ++i)
+                    step_pad.axes[i] = static_cast<std::int16_t>(axes[i]);
+                step_target = play.review_granted() + count;
+            }
+        } else {
+            tcp_response(play, false, "unknown command");
+        }
     }
 
     bool service(retcomm::hub::PlaySession& play) {
-        if (dir.empty()) return true;
+        if (dir.empty() && !tcp_enabled) return true;
         if (!started && play.review_ready() && play.review_field() >= pause_on_field) {
             play.review_pause(true);
-            std::ofstream(dir / "ready") << play.review_field() << '\n';
+            if (!dir.empty()) std::ofstream(dir / "ready") << play.review_field() << '\n';
             started = true;
         }
+        if (tcp_enabled) service_tcp(play);
+        if (dir.empty()) return true;
         const auto now = SDL_GetTicks();
         if (now < next_poll) return true;
         next_poll = now + 100;
@@ -18800,6 +18886,7 @@ int run_direct_play(SDL_Window* window, UiScale& ui, const DirectPlay& d, const 
                                                         : d.args.core.parent_path();
     const fs::path saves = session_save_dir(hub.paths.data_dir, stem, title_dir, args);
     DirectReview review;
+    if (review.tcp_failed) return 1;
     if (!review.dir.empty()) {
         const fs::path entry_state = review.dir / "entry.state";
         std::error_code ec;

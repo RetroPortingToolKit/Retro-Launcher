@@ -1435,17 +1435,34 @@ void PlaySession::draw_match_ended() {
     ImGui::End();
 }
 
-bool PlaySession::review_capture(const fs::path& path) {
+bool PlaySession::review_grant(const rcore_pad& pad) {
+    if (!paused() || !link_.can_grant()) return false;
+    rcore_pad pads[RCORE_MAX_SEATS]{};
+    for (auto& seat : pads) seat.struct_size = sizeof(rcore_pad);
+    pads[0] = pad;
+#if defined(RETCOMM_LINK_PRESENTATION_SIZE)
+    return link_.grant(pads, presentation_width_, presentation_height_);
+#else
+    return link_.grant(pads);
+#endif
+}
+
+std::string PlaySession::review_picture() {
     std::uint32_t width = 0, height = 0;
     const auto pixels = picture_.snapshot(width, height);
-    if (pixels.empty()) return false;
-    std::vector<char> rgb;
-    rgb.reserve(std::size_t(width) * height * 3);
+    if (pixels.empty()) return {};
+    auto ppm = "P6\n" + std::to_string(width) + ' ' + std::to_string(height) + "\n255\n";
+    ppm.reserve(ppm.size() + std::size_t(width) * height * 3);
     for (std::size_t i = 0; i + 3 < pixels.size(); i += 4)
-        rgb.insert(rgb.end(), pixels.begin() + i, pixels.begin() + i + 3);
+        ppm.append(reinterpret_cast<const char*>(pixels.data() + i), 3);
+    return ppm;
+}
+
+bool PlaySession::review_capture(const fs::path& path) {
+    const auto ppm = review_picture();
+    if (ppm.empty()) return false;
     std::ofstream file(path, std::ios::binary);
-    file << "P6\n" << width << ' ' << height << "\n255\n";
-    file.write(rgb.data(), static_cast<std::streamsize>(rgb.size()));
+    file.write(ppm.data(), static_cast<std::streamsize>(ppm.size()));
     file.close();
     return bool(file);
 }

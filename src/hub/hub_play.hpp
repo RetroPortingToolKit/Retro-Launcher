@@ -124,8 +124,12 @@ public:
     void shutdown();
 
     std::uint64_t review_field() const { return link_.frames_done(); }
+    std::uint64_t review_granted() const { return link_.frames_granted(); }
     bool review_ready() const { return link_.state() == corelink::LinkState::Ready && !picture_.empty(); }
     void review_pause(bool pause) { set_paused(pause); }
+    bool review_paused() const { return paused(); }
+    bool review_grant(const rcore_pad& pad);
+    std::string review_picture();
     bool review_capture(const fs::path& path);
 
 private:
