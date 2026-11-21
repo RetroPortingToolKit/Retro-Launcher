@@ -15,6 +15,7 @@
 #include <fstream>
 #include <random>
 #include <sstream>
+#include <string_view>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -141,25 +142,27 @@ bool load_title(const fs::path& path, TitleInfo& out, std::string* error) {
         } else {
             out.title_dir = (out.package.empty() ? out.core : out.package).parent_path();
         }
-        if (j.contains("opts")) {
-            const json& o = j["opts"];
+        for (const char* key : {"opts", "default_opts"}) {
+            if (!j.contains(key)) continue;
+            auto& options = std::string_view(key) == "opts" ? out.opts : out.default_opts;
+            const json& o = j[key];
             if (o.is_array()) {
                 for (const auto& e : o) {
-                    if (!e.is_string()) return fail("\"opts\" entries must be \"key=value\" strings");
+                    if (!e.is_string()) return fail(std::string(key) + " entries must be key=value strings");
                     const std::string kv = e.get<std::string>();
                     const auto eq = kv.find('=');
                     if (eq == std::string::npos || eq == 0)
-                        return fail("\"opts\" entry is not key=value: " + kv);
-                    out.opts.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+                        return fail(std::string(key) + " entry is not key=value: " + kv);
+                    options.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
                 }
             } else if (o.is_object()) {
                 for (auto it = o.begin(); it != o.end(); ++it) {
-                    out.opts.emplace_back(it.key(), it.value().is_string()
+                    options.emplace_back(it.key(), it.value().is_string()
                                                         ? it.value().get<std::string>()
                                                         : it.value().dump());
                 }
             } else if (!o.is_null()) {
-                return fail("\"opts\" must be an array of \"key=value\" strings");
+                return fail(std::string(key) + " must be an array of key=value strings or an object");
             }
         }
         if (j.contains("rom") && j["rom"].is_object()) {

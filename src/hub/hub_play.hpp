@@ -68,6 +68,7 @@ struct PlayArgs {
     std::array<bool, 4> vru_seat{};
     std::array<std::string, 4> vru_device;
     fs::path exe_dir;
+    std::map<std::string, std::string> option_defaults;
     std::map<std::string, std::string> options;
     bool gl = true;
     // Extra NAME=value for the runner, which passes its environment on to the

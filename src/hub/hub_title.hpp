@@ -51,6 +51,8 @@ struct TitleInfo {
     // `opts`: ["key=value", ...] or {"key": "value"}; the command line's --opt
     // wins over these.
     std::vector<std::pair<std::string, std::string>> opts;
+    // `default_opts` uses the same format. Saved platform and title settings can override it.
+    std::vector<std::pair<std::string, std::string>> default_opts;
     bool has_rom = false;
     TitleRom rom;
     // `boxart`: the title's own cover (png or jpg), shown on the home page

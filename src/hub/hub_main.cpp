@@ -10401,6 +10401,7 @@ void setup_title_app(DirectPlay& d, const fs::path& title_json, bool create) {
     if (!d.core_given) d.args.core = t.core;
     if (!d.package_given) d.args.package = t.package;
     if (!d.title_dir_given) d.args.title_dir = t.title_dir;
+    d.args.option_defaults = {t.default_opts.begin(), t.default_opts.end()};
     // The title's opts under the command line's --opt.
     std::map<std::string, std::string> opts;
     for (const auto& [k, v] : t.opts) opts[k] = v;
@@ -11120,7 +11121,8 @@ void apply_player_settings(retcomm::hub::PlayArgs& args, const fs::path& data_di
         drop(plat, "every title's");
         drop(title, "this title's");
     }
-    args.options = retcomm::hub::layer_core_options(plat, title, args.options);
+    auto saved = retcomm::hub::layer_core_options(plat, title, {});
+    args.options = retcomm::hub::layer_core_options(args.option_defaults, saved, args.options);
 }
 
 // A runner from before seats 2-4 took a Transfer Pak (no transfer_pak_seats
@@ -11183,6 +11185,7 @@ struct CoreSettingsPage {
 
     retcomm::hub::PlatformInput input, input_saved;
     std::map<std::string, std::string> plat_opts, plat_saved, title_opts, title_saved;
+    std::map<std::string, std::string> title_defaults;
     // The play overlay's settings (play.ini): every core's, shown here too.
     retcomm::hub::PlayPrefs prefs, prefs_saved;
     // The hub's scaling of the picture (display.ini): layered like the
@@ -11308,11 +11311,13 @@ void open_core_settings(HubModel& hub, const std::string& platform, const std::s
                         const std::string& title_name, const fs::path& core,
                         const fs::path& package,
                         const retcomm::hub::CoreDescription* known = nullptr,
-                        bool direct = false, const fs::path& title_dir = {}) {
+                        bool direct = false, const fs::path& title_dir = {},
+                        const std::map<std::string, std::string>& title_defaults = {}) {
     CoreSettingsPage& p = core_settings_page();
     const fs::path& data = hub.paths.data_dir;
     p.platform = platform;
     p.title_dir = title_dir;
+    p.title_defaults = title_defaults;
     p.vru.vocabulary_checked = false;
     p.vru.test_until_ns = 0;
     p.vru.test_text.clear();
@@ -11616,8 +11621,10 @@ void draw_core_option_row(CoreSettingsPage& p, const retcomm::hub::CoreOptionDec
     const auto own = layer.find(o.key);
     const bool set = own != layer.end();
     std::string inherited = o.has_default ? o.default_value : std::string();
-    if (p.title_scope)
+    if (p.title_scope) {
+        if (const auto it = p.title_defaults.find(o.key); it != p.title_defaults.end()) inherited = it->second;
         if (const auto it = p.plat_opts.find(o.key); it != p.plat_opts.end()) inherited = it->second;
+    }
     const std::string cur = set ? own->second : inherited;
     const std::string label = o.label.empty() ? o.key : o.label;
     const char* inherit_word = p.title_scope ? "All titles" : "Default";
@@ -17369,7 +17376,7 @@ DirectAction draw_direct_actions(DirectHome& h, HubModel& hub, const Theme& th) 
         auto open_tab = [&](bool gamepads) {
             open_core_settings(hub, h.platform, h.title_key, h.name, h.d.args.core,
                                h.d.args.package, h.desc_ready ? &h.desc : nullptr,
-                               /*direct=*/true, h.title_dir);
+                               /*direct=*/true, h.title_dir, h.d.args.option_defaults);
             core_settings_page().gamepads_tab = gamepads;
         };
         if (ImGui::Button("System", ImVec2(half, 0))) open_tab(false);
@@ -17861,7 +17868,7 @@ bool direct_step_back(DirectHome& h, HubModel& hub) {
 
 void open_direct_core_settings(DirectHome& h, HubModel& hub, const char* section) {
     open_core_settings(hub, h.platform, h.title_key, h.name, h.d.args.core, h.d.args.package,
-                       h.desc_ready ? &h.desc : nullptr, /*direct=*/true, h.title_dir);
+                       h.desc_ready ? &h.desc : nullptr, /*direct=*/true, h.title_dir, h.d.args.option_defaults);
     core_settings_page().section = section;
 }
 
@@ -18592,15 +18599,15 @@ int run_direct_home(SDL_Window* window, UiScale& ui, const Theme& th, const Dire
 // The native review selector owns a fresh directory and uses the same Direct
 // session as the launcher. Requests are published atomically by the selector.
 // Ordinary sessions have no review directory and perform no file polling.
-struct TourReview {
+struct DirectReview {
     fs::path dir;
     std::uint64_t pause_on_field = 0;
     std::uint64_t next_poll = 0;
     std::uint64_t sequence = 0;
     bool started = false;
 
-    explicit TourReview(bool tour) {
-        if (const char* value = std::getenv("RETCOMM_TOUR_REVIEW_DIR"); tour && value && *value) {
+    DirectReview() {
+        if (const char* value = std::getenv("RETCOMM_TOUR_REVIEW_DIR"); value && *value) {
             const fs::path candidate = retro::corelink::utf8_path(value);
             std::ifstream setup(candidate / "start-field");
             if (candidate.is_absolute() && (setup >> pause_on_field) && pause_on_field)
@@ -18692,7 +18699,7 @@ int run_direct_play(SDL_Window* window, UiScale& ui, const DirectPlay& d, const 
                  d.args.core.string().c_str(), packaged ? " with package " : "",
                  packaged ? d.args.package.string().c_str() : "", session.string().c_str(),
                  saves.string().c_str());
-    TourReview review(args.exploration_tour);
+    DirectReview review;
     bool running = true;
     while (running && !play.finished()) {
         hub_sync_open_gamepads();
