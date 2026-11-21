@@ -10380,7 +10380,7 @@ struct DirectPlay {
 bool is_path_flag(const std::string& a) {
     return a == "--run-core" || a == "--core" || a == "--package" || a == "--rom" ||
            a == "--title-dir" || a == "--tpak1-rom" || a == "--tpak1-save" || a == "--title" ||
-           a == "--runner" || a == "--hub";
+           a == "--runner" || a == "--hub" || a == "--tour-source-rom";
 }
 
 DirectPlay parse_direct_play(const std::vector<std::string>& argv, const fs::path& cwd) {
@@ -10405,7 +10405,8 @@ DirectPlay parse_direct_play(const std::vector<std::string>& argv, const fs::pat
         else if (a == "--title-dir" && has_val) {
             d.title_dir_given = true;
             d.args.title_dir = abs(argv[++i]);
-        } else if (a == "--tpak1-rom" && has_val) d.args.tpak_rom[0] = abs_s(argv[++i]);
+        } else if (a == "--tour-source-rom" && has_val) d.args.tour_source_rom = abs(argv[++i]);
+        else if (a == "--tpak1-rom" && has_val) d.args.tpak_rom[0] = abs_s(argv[++i]);
         else if (a == "--tpak1-save" && has_val) d.args.tpak_save[0] = abs(argv[++i]);
         else if (a == "--title" && has_val) d.title_arg = abs(argv[++i]);
         else if (a == "--runner" && has_val) d.runner = abs(argv[++i]);
@@ -16570,6 +16571,10 @@ struct DirectHome {
     // compatibility metadata; ordinary titles are installed independently.
     std::vector<retcomm::InstalledRomhack> romhacks;
     std::string selected_tour;
+    std::map<std::string, fs::path> tour_sources;
+    fs::path tour_state_dir;
+    std::shared_ptr<TitleRomPick> tour_pick;
+    std::optional<retcomm::TourSourceRom> tour_pick_rom;
     std::string status;                     // the last thing that happened
     bool status_bad = false;
     std::vector<std::string> session_notes; // the last session's "mods:" lines
@@ -16917,6 +16922,57 @@ const retcomm::InstalledRomhack* enabled_tour(const DirectHome& h) {
     return tour && tour->tour && tour->error.empty() ? tour : nullptr;
 }
 
+fs::path tour_source_state(const fs::path& data, const retcomm::TourSourceRom& rom) {
+    return data / "tour-sources" / rom.sha256;
+}
+
+void begin_tour_rom_pick(DirectHome& h, const retcomm::TourSourceRom& kind) {
+    if (!h.tour_pick) h.tour_pick = std::make_shared<TitleRomPick>();
+    TitleRomPick& p = *h.tour_pick;
+    {
+        std::lock_guard<std::mutex> lock(p.mu);
+        if (p.busy || p.answered) return;
+        p.busy = true;
+        h.tour_pick_rom = kind;
+    }
+    p.filter_name = kind.name;
+    p.filter_pattern = "z64";
+    p.filters[0] = {p.filter_name.c_str(), p.filter_pattern.c_str()};
+    SDL_ShowOpenFileDialog(on_title_rom_dialog, new std::shared_ptr<TitleRomPick>(h.tour_pick),
+                           h.window, p.filters, 1, nullptr, false);
+}
+
+void take_tour_rom_pick(DirectHome& h) {
+    if (!h.tour_pick || !h.tour_pick_rom) return;
+    std::string path, error;
+    {
+        std::lock_guard<std::mutex> lock(h.tour_pick->mu);
+        if (!h.tour_pick->answered) return;
+        h.tour_pick->answered = false;
+        path = h.tour_pick->path;
+        error = h.tour_pick->error;
+    }
+    const auto rom = *h.tour_pick_rom;
+    h.tour_pick_rom.reset();
+    if (!error.empty()) {
+        set_direct_status(h, "The file dialog could not open. " + error, true);
+        return;
+    }
+    if (path.empty()) return;
+    const auto chosen = retro::corelink::utf8_path(path);
+    const retcomm::hub::TitleRom requirement{{}, true, rom.bytes, rom.sha256, rom.name};
+    if (!retcomm::hub::check_rom(chosen, requirement).ok) {
+        set_direct_status(h, "This file does not match the supported " + rom.name + ".", true);
+        return;
+    }
+    if (!retcomm::hub::remember_rom(tour_source_state(h.tour_state_dir, rom), chosen, &error)) {
+        set_direct_status(h, "Could not remember the source ROM. " + error, true);
+        return;
+    }
+    h.tour_sources[rom.sha256] = chosen;
+    set_direct_status(h, rom.name + " is ready.", false);
+}
+
 // The base this title is set to play (its system.romhack option, platform layer
 // then title layer, as a session is given them), and that base's save dir.
 std::string direct_base_id(const DirectHome& h, const HubModel& hub) {
@@ -16937,6 +16993,13 @@ fs::path session_save_dir(const fs::path& data_dir, const std::string& title_key
     const retcomm::InstalledRomhack* r = retcomm::find_romhack(list, base);
     if (r && r->tour) {
         args.exploration_tour = true;
+        if (r->source_rom && r->error.empty()) {
+            args.tour_source_name = r->source_rom->name;
+            if (args.tour_source_rom.empty()) {
+                args.tour_source_rom = retcomm::hub::remembered_rom(
+                    tour_source_state(data_dir, *r->source_rom));
+            }
+        }
         return {};
     }
     return retcomm::base_save_dir(data_dir, title_key, base, r && r->saves_shared);
@@ -18260,6 +18323,18 @@ DirectAction draw_direct_overlay(DirectHome& h, HubModel& hub, const Theme& th, 
                     ImGui::PopID();
                 }
                 ImGui::EndChild();
+                if (const auto* tour = enabled_tour(h); tour && tour->source_rom) {
+                    const auto& rom = *tour->source_rom;
+                    auto [saved, added] = h.tour_sources.try_emplace(rom.sha256);
+                    if (added) saved->second = retcomm::hub::remembered_rom(
+                        tour_source_state(h.tour_state_dir, rom));
+                    const std::string label = saved->second.empty()
+                        ? rom.name + " required"
+                        : rom.name + " · " + retro::corelink::path_utf8(saved->second.filename());
+                    ov::muted(label.c_str());
+                    if (ImGui::Button(saved->second.empty() ? "Choose ROM" : "Change ROM"))
+                        begin_tour_rom_pick(h, rom);
+                }
                 ImGui::BeginDisabled(!enabled_tour(h) || h.d.args.rom.empty());
                 if (ov::action_button("Launch Tour", true, 0.f)) act = DirectAction::Play;
                 ImGui::EndDisabled();
@@ -18455,6 +18530,7 @@ int run_direct_home(SDL_Window* window, UiScale& ui, const Theme& th, const Dire
         hub.rows = {row};
         hub.selected = 0;
     }
+    h.tour_state_dir = hub.paths.data_dir;
     refresh_direct_mods(h);
 
     start_direct_boxart(h, hub);
@@ -18472,6 +18548,7 @@ int run_direct_home(SDL_Window* window, UiScale& ui, const Theme& th, const Dire
     while (running) {
         hub_sync_open_gamepads();
         take_title_rom_pick(h);
+        take_tour_rom_pick(h);
         take_dev_pick(h);
         take_direct_boxart(h);
         if (const int gen = h.updates.generation(); gen != h.updates_seen) {
@@ -18689,6 +18766,10 @@ int run_direct_play(SDL_Window* window, UiScale& ui, const DirectPlay& d, const 
     std::string err;
     limit_transfer_paks(args, rr);
     if (!play.start(args, runner, session, saves, &err)) {
+        if (std::getenv("RETCOMM_TOUR_REVIEW_DIR") && std::getenv("RETCOMM_TOUR_REVIEW_HIDDEN")) {
+            std::fprintf(stderr, "retro-hub: %s\n", err.c_str());
+            return 1;
+        }
         return run_direct_error(window, ui, "Cannot start " + d.args.core.string(), {err}, nullptr);
     }
     std::fprintf(stderr, "retro-hub: running %s%s%s (session %s, saves %s)\n",

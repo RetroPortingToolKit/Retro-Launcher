@@ -1,6 +1,7 @@
 #include "retcomm/romhacks.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <fstream>
 
 namespace retcomm {
@@ -63,6 +64,16 @@ InstalledRomhack read_base(const fs::path& dir) {
             delta = val;
         } else if (section == "patch" && key == "file") {
             patch = val;
+        } else if (section == "source-rom") {
+            if (!r.source_rom) r.source_rom.emplace();
+            auto& rom = *r.source_rom;
+            if (key == "name") rom.name = val;
+            else if (key == "sha256") rom.sha256 = val;
+            else if (key == "bytes") {
+                const auto end = val.data() + val.size();
+                const auto result = std::from_chars(val.data(), end, rom.bytes);
+                if (result.ec != std::errc{} || result.ptr != end) rom.bytes = 0;
+            }
         }
     }
     if (r.title.empty()) r.title = r.id.empty() ? dname : r.id;
@@ -76,6 +87,14 @@ InstalledRomhack read_base(const fs::path& dir) {
         r.error = "'" + r.id + "' is not a package id";
     } else if (r.tour && r.saves_shared) {
         r.error = "A tour cannot share campaign saves.";
+    } else if (r.source_rom) {
+        const auto& rom = *r.source_rom;
+        if (!r.tour || rom.name.empty() || rom.bytes == 0 || rom.sha256.size() != 64 ||
+            rom.sha256.find_first_not_of("0123456789abcdef") != std::string::npos) {
+            r.error = "The tour's source ROM information is incomplete.";
+        } else if (!fs::is_regular_file(tour_preparation_tool(dir.parent_path().parent_path()))) {
+            r.error = "The tour preparation tool is missing.";
+        }
     } else if (r.tour && (patch.empty() || !fs::is_regular_file(dir / patch))) {
         r.error = "The installed tour patch is missing.";
     } else if (delta.empty() || !fs::exists(dir / delta)) {
@@ -86,6 +105,14 @@ InstalledRomhack read_base(const fs::path& dir) {
 }
 
 }  // namespace
+
+fs::path tour_preparation_tool(const fs::path& title_dir) {
+#ifdef _WIN32
+    return title_dir / "tour-prep" / "prepare-tour.exe";
+#else
+    return title_dir / "tour-prep" / "prepare-tour";
+#endif
+}
 
 std::vector<InstalledRomhack> scan_romhacks(const fs::path& title_dir) {
     std::vector<InstalledRomhack> out;

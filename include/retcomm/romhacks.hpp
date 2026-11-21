@@ -15,6 +15,8 @@
 #include "retcomm/mods.hpp"
 
 #include <filesystem>
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -23,6 +25,12 @@ namespace fs = std::filesystem;
 
 // The core option a base is selected by. Empty: the stock game.
 inline constexpr const char* kRomhackOption = "system.romhack";
+
+struct TourSourceRom {
+    std::string name;
+    std::string sha256;
+    std::uint64_t bytes = 0;
+};
 
 struct InstalledRomhack {
     std::string id;       // = its directory name under romhacks/
@@ -34,6 +42,7 @@ struct InstalledRomhack {
     // A tour is exposed through Mods and gets a fresh save directory per play.
     bool tour = false;
     std::string source;
+    std::optional<TourSourceRom> source_rom;
     fs::path dir;
     std::string error;    // non-empty: listed, but the core would refuse it
 };
@@ -43,6 +52,9 @@ struct InstalledRomhack {
 // whose delta is missing is listed with `error` set, so the picker can say why
 // instead of hiding it.
 std::vector<InstalledRomhack> scan_romhacks(const fs::path& title_dir);
+
+// A source-ROM tour is prepared on the user's machine by the bundled tool.
+fs::path tour_preparation_tool(const fs::path& title_dir);
 
 // The installed romhack with this id, or null.
 const InstalledRomhack* find_romhack(const std::vector<InstalledRomhack>& list,

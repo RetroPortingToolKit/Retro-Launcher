@@ -4,6 +4,7 @@
 #include "imgui.h"
 
 #include "hub/hub_gl.hpp"
+#include "retcomm/romhacks.hpp"
 #include "runner_probe.hpp" // Retro-Runtime: probe_runner
 #include "state_envelope.hpp"
 
@@ -126,6 +127,10 @@ bool PlaySession::start(const PlayArgs& args, const fs::path& runner, const fs::
     osd_.set_fps_visible(prefs_.show_fps);
     picture_.set_style(args.picture);
     fs::path actual_save_dir = save_dir;
+    if (!args.tour_source_name.empty() && args.tour_source_rom.empty()) {
+        if (error) *error = "Choose " + args.tour_source_name + " in Mods to launch this tour.";
+        return false;
+    }
     if (args.exploration_tour) {
         std::error_code ec;
         const fs::path temporary = fs::temp_directory_path(ec);
@@ -152,6 +157,28 @@ bool PlaySession::start(const PlayArgs& args, const fs::path& runner, const fs::
     // generic core every packaged title shares.
     const fs::path& owner = args.package.empty() ? args.core : args.package;
     spec.title_dir = args.title_dir.empty() ? owner.parent_path() : args.title_dir;
+    if (args.exploration_tour && !args.tour_source_name.empty()) {
+        const auto tool = retcomm::tour_preparation_tool(spec.title_dir);
+        const auto prepared = tour_saves_ / "title";
+        corelink::SpawnSpec prep;
+        prep.log = tour_saves_ / "prepare.log";
+        prep.args = {corelink::path_utf8(tool),
+                     "--source-rom", corelink::path_utf8(args.tour_source_rom),
+                     "--stock", args.rom, "--prepare-session", corelink::path_utf8(prepared),
+                     "--title-package", corelink::path_utf8(spec.title_dir),
+                     "--startup-deltas", corelink::path_utf8(tool.parent_path()),
+                     "--tour", args.options.at(retcomm::kRomhackOption)};
+        std::string problem;
+        const auto code = corelink::run_to_completion(prep, -1, &problem);
+        if (!code || *code != 0) {
+            const auto lines = tail_lines(prep.log, 1);
+            if (problem.empty() && !lines.empty()) problem = lines.front();
+            if (error) *error = "Could not prepare the tour. " + problem;
+            shutdown();
+            return false;
+        }
+        spec.title_dir = prepared;
+    }
     spec.session_dir = session_dir;
     spec.gpu_capabilities = gpu_frames_.capabilities();
     spec.cpu_pixel_pairs = Picture::supports_pixel_pairs();
