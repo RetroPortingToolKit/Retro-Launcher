@@ -40,7 +40,7 @@ InstalledRomhack read_base(const fs::path& dir) {
         r.error = "base.toml is unreadable";
         return r;
     }
-    std::string section, delta;
+    std::string section, delta, patch;
     for (std::string line; std::getline(in, line);) {
         const std::string t = trim(line);
         if (t.empty() || t[0] == '#') continue;
@@ -57,8 +57,12 @@ InstalledRomhack read_base(const fs::path& dir) {
             else if (key == "version") r.version = val;
             else if (key == "title") r.title = val;
             else if (key == "saves") r.saves_shared = val == "shared-with-stock";
+            else if (key == "kind") r.tour = val == "tour";
+            else if (key == "source" && val.rfind("https://github.com/", 0) == 0) r.source = val;
         } else if (section == "delta" && key == "file") {
             delta = val;
+        } else if (section == "patch" && key == "file") {
+            patch = val;
         }
     }
     if (r.title.empty()) r.title = r.id.empty() ? dname : r.id;
@@ -70,6 +74,10 @@ InstalledRomhack read_base(const fs::path& dir) {
         r.id = dname;
     } else if (!valid_id(r.id)) {
         r.error = "'" + r.id + "' is not a package id";
+    } else if (r.tour && r.saves_shared) {
+        r.error = "A tour cannot share campaign saves.";
+    } else if (r.tour && (patch.empty() || !fs::is_regular_file(dir / patch))) {
+        r.error = "The installed tour patch is missing.";
     } else if (delta.empty() || !fs::exists(dir / delta)) {
         r.error = "its delta package is missing (" + (delta.empty() ? std::string("none named")
                                                                       : delta) + ")";

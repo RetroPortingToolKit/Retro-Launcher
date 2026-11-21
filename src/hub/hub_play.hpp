@@ -83,6 +83,7 @@ struct PlayArgs {
     // not persisted).
     PlayPrefs prefs;
     fs::path data_dir;
+    bool exploration_tour = false;
     // How the frame is scaled to the window (hub_core_settings.hpp,
     // "display"): the title's, over its platform's. Presentation only.
     PictureStyle picture;
@@ -117,6 +118,11 @@ public:
     // The player chose to leave (Direct mode then exits the app).
     bool finished() const { return finished_; }
     void shutdown();
+
+    std::uint64_t review_field() const { return link_.frames_done(); }
+    bool review_ready() const { return link_.state() == corelink::LinkState::Ready && !picture_.empty(); }
+    void review_pause(bool pause) { set_paused(pause); }
+    bool review_capture(const fs::path& path);
 
 private:
     void fill_pads(rcore_pad pads[RCORE_MAX_SEATS]);
@@ -181,6 +187,7 @@ private:
 
     corelink::CoreLink link_;
     PlayArgs args_;
+    fs::path tour_saves_;
     std::uint32_t presentation_width_ = 0, presentation_height_ = 0;
     bool menu_open_ = false;
     bool menu_focus_ = false; // the menu just opened: put the nav ring on it

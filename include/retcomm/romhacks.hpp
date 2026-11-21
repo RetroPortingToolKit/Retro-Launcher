@@ -31,6 +31,9 @@ struct InstalledRomhack {
     // base.toml [base] saves: "separate" (the default) or "shared-with-stock",
     // the hack author's statement that the save layout is unchanged.
     bool saves_shared = false;
+    // A tour is exposed through Mods and gets a fresh save directory per play.
+    bool tour = false;
+    std::string source;
     fs::path dir;
     std::string error;    // non-empty: listed, but the core would refuse it
 };
