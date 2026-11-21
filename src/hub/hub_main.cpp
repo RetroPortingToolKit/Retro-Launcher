@@ -16501,6 +16501,7 @@ struct DirectHome {
     // Legacy/developer romhack selections still need their save and mod
     // compatibility metadata; ordinary titles are installed independently.
     std::vector<retcomm::InstalledRomhack> romhacks;
+    std::string selected_tour;
     std::string status;                     // the last thing that happened
     bool status_bad = false;
     std::vector<std::string> session_notes; // the last session's "mods:" lines
@@ -16843,6 +16844,11 @@ void refresh_direct_mods(DirectHome& h) {
     h.romhacks = retcomm::scan_romhacks(h.title_dir);
 }
 
+const retcomm::InstalledRomhack* enabled_tour(const DirectHome& h) {
+    const auto* tour = retcomm::find_romhack(h.romhacks, h.selected_tour);
+    return tour && tour->tour && tour->error.empty() ? tour : nullptr;
+}
+
 // The base this title is set to play (its system.romhack option, platform layer
 // then title layer, as a session is given them), and that base's save dir.
 std::string direct_base_id(const DirectHome& h, const HubModel& hub) {
@@ -16854,12 +16860,16 @@ std::string direct_base_id(const DirectHome& h, const HubModel& hub) {
 }
 
 fs::path session_save_dir(const fs::path& data_dir, const std::string& title_key,
-                          const fs::path& title_dir, const retcomm::hub::PlayArgs& args) {
+                          const fs::path& title_dir, retcomm::hub::PlayArgs& args) {
     const auto it = args.options.find(retcomm::kRomhackOption);
     const std::string base = it == args.options.end() ? std::string() : it->second;
     if (base.empty()) return data_dir / "saves" / title_key;
     const auto list = retcomm::scan_romhacks(title_dir);
     const retcomm::InstalledRomhack* r = retcomm::find_romhack(list, base);
+    if (r && r->tour) {
+        args.exploration_tour = true;
+        return {};
+    }
     return retcomm::base_save_dir(data_dir, title_key, base, r && r->saves_shared);
 }
 
@@ -17264,7 +17274,8 @@ DirectAction draw_direct_actions(DirectHome& h, HubModel& hub, const Theme& th) 
         const float upd_w = std::max(120.f, w * 0.32f);
         ImGui::BeginDisabled(!have_rom);
         if (have_rom) take_direct_focus(h);
-        if (good_button("Play", th, ImVec2(w - upd_w - gap, big))) act = DirectAction::Play;
+        if (good_button(enabled_tour(h) ? "Launch Tour" : "Play", th, ImVec2(w - upd_w - gap, big)))
+            act = DirectAction::Play;
         ImGui::EndDisabled();
         ImGui::SameLine(0.f, gap);
         // The game, its core, the runner and this hub (hub_update.hpp).
@@ -17616,6 +17627,14 @@ bool start_direct_session(retcomm::hub::PlaySession& play, const DirectHome& h,
     }
     retcomm::hub::PlayArgs args = h.d.args;
     apply_player_settings(args, hub.paths.data_dir, hub.exe_dir, h.platform, h.title_key);
+    if (!h.selected_tour.empty()) {
+        const auto* tour = enabled_tour(h);
+        if (!tour) {
+            *why = "The enabled tour is unavailable. Choose another tour or turn it off in Mods.";
+            return false;
+        }
+        args.options[retcomm::kRomhackOption] = tour->id;
+    }
     const fs::path session = hub.paths.data_dir / "sessions" / h.title_key;
     // Per base: a romhack's saves are its own (romhacks.hpp base_save_dir).
     const fs::path saves = session_save_dir(hub.paths.data_dir, h.title_key, h.title_dir, args);
@@ -17846,8 +17865,9 @@ DirectAction draw_direct_home_overlay(DirectHome& h, HubModel& hub, const Theme&
     }
     ImGui::BeginDisabled(!have_rom);
     if (have_rom) take_direct_focus(h);
-    if (ov::action_button("Play", true, w)) act = DirectAction::Play;
+    if (ov::action_button(enabled_tour(h) ? "Launch Tour" : "Play", true, w)) act = DirectAction::Play;
     ImGui::EndDisabled();
+    if (const auto* tour = enabled_tour(h)) ov::muted(tour->title.c_str());
     if (!h.status.empty()) {
         if (h.status_bad) ov::banner(h.status.c_str());
         else ov::muted(h.status.c_str());
@@ -18133,7 +18153,39 @@ DirectAction draw_direct_overlay(DirectHome& h, HubModel& hub, const Theme& th, 
     } else {
         switch (h.page) {
         case DirectPage::Mods: {
-            const auto* b = retcomm::find_romhack(h.romhacks, direct_base_id(h, hub));
+            if (std::any_of(h.romhacks.begin(), h.romhacks.end(),
+                            [](const auto& base) { return base.tour; })) {
+                overlay_group_label("Exploration tours");
+                const float height = std::min(ImGui::GetContentRegionAvail().y * 0.36f,
+                                              6.f * ImGui::GetFrameHeightWithSpacing());
+                ImGui::BeginChild("##tour_list", ImVec2(0, height), ImGuiChildFlags_NavFlattened);
+                for (const auto& tour : h.romhacks) {
+                    if (!tour.tour) continue;
+                    ImGui::PushID(tour.id.c_str());
+                    bool selected = h.selected_tour == tour.id;
+                    ImGui::BeginDisabled(!tour.error.empty() && !selected);
+                    if (ImGui::Checkbox(tour.title.c_str(), &selected)) {
+                        h.selected_tour = selected ? tour.id : std::string();
+                        h.status.clear();
+                    }
+                    ImGui::EndDisabled();
+                    if (!tour.error.empty()) ov::muted(tour.error.c_str());
+                    if (!tour.source.empty()) {
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Source") && !SDL_OpenURL(tour.source.c_str()))
+                            set_direct_status(h, SDL_GetError(), true);
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::EndChild();
+                ImGui::BeginDisabled(!enabled_tour(h) || h.d.args.rom.empty());
+                if (ov::action_button("Launch Tour", true, 0.f)) act = DirectAction::Play;
+                ImGui::EndDisabled();
+                if (h.status_bad && !h.status.empty()) ov::banner(h.status.c_str());
+                ImGui::Separator();
+            }
+            const auto* b = enabled_tour(h);
+            if (!b) b = retcomm::find_romhack(h.romhacks, direct_base_id(h, hub));
             g_mods_page_base = b ? std::optional<retcomm::InstalledRomhack>(*b) : std::nullopt;
             draw_shell_mods(hub, th, m);
             g_mods_page_base.reset();
@@ -18459,6 +18511,53 @@ int run_direct_home(SDL_Window* window, UiScale& ui, const Theme& th, const Dire
     return h.restart ? kDirectRestart : 0;
 }
 
+// The native review selector owns a fresh directory and uses the same Direct
+// session as the launcher. Requests are published atomically by the selector.
+// Ordinary sessions have no review directory and perform no file polling.
+struct TourReview {
+    fs::path dir;
+    std::uint64_t pause_on_field = 0;
+    std::uint64_t next_poll = 0;
+    std::uint64_t sequence = 0;
+    bool started = false;
+
+    explicit TourReview(bool tour) {
+        if (const char* value = std::getenv("RETCOMM_TOUR_REVIEW_DIR"); tour && value && *value) {
+            const fs::path candidate = retro::corelink::utf8_path(value);
+            std::ifstream setup(candidate / "start-field");
+            if (candidate.is_absolute() && (setup >> pause_on_field) && pause_on_field)
+                dir = candidate;
+        }
+    }
+
+    bool service(retcomm::hub::PlaySession& play) {
+        if (dir.empty()) return true;
+        if (!started && play.review_ready() && play.review_field() >= pause_on_field) {
+            play.review_pause(true);
+            std::ofstream(dir / "ready") << play.review_field() << '\n';
+            started = true;
+        }
+        const auto now = SDL_GetTicks();
+        if (now < next_poll) return true;
+        next_poll = now + 100;
+        std::ifstream request(dir / "request");
+        std::string operation;
+        std::uint64_t id = 0;
+        if (!(request >> id >> operation) || id <= sequence) return true;
+        if (operation != "close" && !started) return true;
+        sequence = id;
+        const std::string suffix = std::to_string(id);
+        bool ok = true;
+        if (operation == "pause") play.review_pause(true);
+        else if (operation == "play") play.review_pause(false);
+        else if (operation == "capture")
+            ok = play.review_capture(dir / ("capture-" + suffix + ".ppm"));
+        else if (operation != "close") ok = false;
+        std::ofstream(dir / ("reply-" + suffix)) << (ok ? "ok " : "failed ") << play.review_field() << '\n';
+        return operation != "close";
+    }
+};
+
 int run_direct_play(SDL_Window* window, UiScale& ui, const DirectPlay& d, const HubModel& hub) {
     retcomm::hub::PlaySession play;
     const bool packaged = !d.args.package.empty();
@@ -18511,6 +18610,7 @@ int run_direct_play(SDL_Window* window, UiScale& ui, const DirectPlay& d, const 
                  d.args.core.string().c_str(), packaged ? " with package " : "",
                  packaged ? d.args.package.string().c_str() : "", session.string().c_str(),
                  saves.string().c_str());
+    TourReview review(args.exploration_tour);
     bool running = true;
     while (running && !play.finished()) {
         hub_sync_open_gamepads();
@@ -18529,6 +18629,7 @@ int run_direct_play(SDL_Window* window, UiScale& ui, const DirectPlay& d, const 
             }
         }
         play.tick(window);
+        if (!review.service(play)) break;
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         retcomm::hub::overlay::pad_nav_frame(pad_capture_active());
@@ -18752,6 +18853,8 @@ int main(int argc, char** argv) {
     // back into the logical 1280x800 this UI is written against.
     SDL_WindowFlags window_flags =
         SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if (std::getenv("RETCOMM_TOUR_REVIEW_DIR") && std::getenv("RETCOMM_TOUR_REVIEW_HIDDEN"))
+        window_flags |= SDL_WINDOW_HIDDEN;
     #if defined(__ANDROID__)
     // Immersive: targetSdk 35+ draws edge-to-edge, so a windowed hub would sit
     // under the status and navigation bars.

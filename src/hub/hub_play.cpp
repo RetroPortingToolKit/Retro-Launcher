@@ -116,8 +116,23 @@ bool PlaySession::start(const PlayArgs& args, const fs::path& runner, const fs::
     prefs_ = args.prefs;
     osd_.set_fps_visible(prefs_.show_fps);
     picture_.set_style(args.picture);
+    fs::path actual_save_dir = save_dir;
+    if (args.exploration_tour) {
+        std::error_code ec;
+        const fs::path temporary = fs::temp_directory_path(ec);
+        if (!ec) {
+            const fs::path candidate = temporary /
+                ("retro-tour-" + std::to_string(SDL_GetPerformanceCounter()));
+            if (fs::create_directory(candidate, ec)) tour_saves_ = candidate;
+        }
+        if (tour_saves_.empty()) {
+            if (error) *error = "Could not create a temporary save directory for the tour.";
+            return false;
+        }
+        actual_save_dir = tour_saves_;
+    }
     // A title's save states live with its saves: <save_dir>/states/slotNN.rstate.
-    states_dir_ = save_dir / "states";
+    states_dir_ = actual_save_dir / "states";
     corelink::LaunchSpec spec;
     spec.runner = runner;
     spec.core = args.core;
@@ -129,7 +144,7 @@ bool PlaySession::start(const PlayArgs& args, const fs::path& runner, const fs::
     spec.title_dir = args.title_dir.empty() ? owner.parent_path() : args.title_dir;
     spec.session_dir = session_dir;
     spec.gpu_capabilities = gpu_frames_.capabilities();
-    spec.save_dir = save_dir;
+    spec.save_dir = actual_save_dir;
     spec.gl = args.gl && runner_lends_gl(runner);
     if (args.gl && !spec.gl)
         SDL_Log("retro-hub: %s lends no GL context (gl 0); the core runs without one",
@@ -140,7 +155,7 @@ bool PlaySession::start(const PlayArgs& args, const fs::path& runner, const fs::
     spec.extra_args = args.net_args;
     netplay_ = !args.net_args.empty();
     for (std::size_t seat = 0; seat < args.tpak_save.size(); ++seat)
-        if (!args.tpak_rom[seat].empty() && !args.tpak_save[seat].empty())
+        if (!args.exploration_tour && !args.tpak_rom[seat].empty() && !args.tpak_save[seat].empty())
             spec.save_files["tpak" + std::to_string(seat + 1)] = args.tpak_save[seat];
     // The VRU's seat (one at most: Hey You Pikachu's is port 4). The runner
     // is told with --vruN; a vendored link without accessory data cannot be,
@@ -902,7 +917,7 @@ void PlaySession::draw_menu_overlay() {
     items.push_back({"Resume", {}, false, true, false});
     items.push_back({"Save states", {}, false, link_.states_supported() && !netplay_, false});
     items.push_back({"Show FPS", prefs_.show_fps ? "On" : "Off", false, true, false});
-    items.push_back({"Close game", {}, true, true, true});
+    items.push_back({args_.exploration_tour ? "End Tour" : "Close game", {}, true, true, true});
     const int picked = hov::rail(m, "##qm_rail", items, &focus_first);
     if (menu_focus_ && !focus_first) menu_focus_ = false;
     switch (picked) {
@@ -1038,7 +1053,7 @@ void PlaySession::draw_menu() {
         if (audio_) SDL_SetAudioStreamGain(audio_, float(vol) / 100.0f);
     }
     if (ImGui::IsItemDeactivatedAfterEdit()) save_prefs();
-    if (ImGui::Button("Close game", ImVec2(220, 0))) {
+    if (ImGui::Button(args_.exploration_tour ? "End Tour" : "Close game", ImVec2(220, 0))) {
         user_quit_ = true;
         link_.stop();
     }
@@ -1107,6 +1122,21 @@ void PlaySession::draw_match_ended() {
     ImGui::End();
 }
 
+bool PlaySession::review_capture(const fs::path& path) {
+    std::uint32_t width = 0, height = 0;
+    const auto pixels = picture_.snapshot(width, height);
+    if (pixels.empty()) return false;
+    std::vector<char> rgb;
+    rgb.reserve(std::size_t(width) * height * 3);
+    for (std::size_t i = 0; i + 3 < pixels.size(); i += 4)
+        rgb.insert(rgb.end(), pixels.begin() + i, pixels.begin() + i + 3);
+    std::ofstream file(path, std::ios::binary);
+    file << "P6\n" << width << ' ' << height << "\n255\n";
+    file.write(rgb.data(), static_cast<std::streamsize>(rgb.size()));
+    file.close();
+    return bool(file);
+}
+
 void PlaySession::shutdown() {
     turbo_ = turbo_key_ = turbo_pad_ = false;
     if (turbo_running_) set_turbo_running(false);
@@ -1121,6 +1151,13 @@ void PlaySession::shutdown() {
                 static_cast<unsigned long long>(gpu_stats.releases),
                 static_cast<unsigned long long>(gpu_stats.refused));
     if (link_.state() != corelink::LinkState::Idle) link_.stop();
+    if (!tour_saves_.empty()) {
+        std::error_code ec;
+        fs::remove_all(tour_saves_, ec);
+        if (ec)
+            SDL_Log("retro-hub: could not remove tour data: %s", ec.message().c_str());
+        tour_saves_.clear();
+    }
     if (audio_) {
         SDL_DestroyAudioStream(audio_);
         audio_ = nullptr;

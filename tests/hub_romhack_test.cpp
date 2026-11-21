@@ -46,6 +46,29 @@ void install(const fs::path& title, const std::string& dir, const std::string& t
     if (with_delta) write(title / "romhacks" / dir / "delta.so", "x");
 }
 
+void test_tours(const fs::path& dir) {
+    const fs::path title = dir / "tours";
+    auto tour = [](const std::string& id, const std::string& saves) {
+        auto toml = base_toml(id, id, saves);
+        toml.insert(toml.find("[stock]"),
+                    "kind = \"tour\"\nsource = \"https://github.com/example/tour\"\n");
+        return toml;
+    };
+    install(title, "tour.ready", tour("tour.ready", "separate"));
+    write(title / "romhacks" / "tour.ready" / "patch.bps", "test");
+    install(title, "tour.shared", tour("tour.shared", "shared-with-stock"));
+    install(title, "tour.incomplete", tour("tour.incomplete", "separate"));
+    const auto entries = scan_romhacks(title);
+    const auto* ready = find_romhack(entries, "tour.ready");
+    check(ready && ready->tour && ready->error.empty() &&
+          ready->source == "https://github.com/example/tour", "installed tour and source are shown");
+    const auto* shared = find_romhack(entries, "tour.shared");
+    check(shared && shared->tour && !shared->error.empty(), "tour cannot share campaign saves");
+    const auto* incomplete = find_romhack(entries, "tour.incomplete");
+    check(incomplete && incomplete->tour && !incomplete->error.empty(),
+          "tour with a missing patch cannot be enabled");
+}
+
 void test_scan(const fs::path& dir) {
     const fs::path title = dir / "title";
     check(scan_romhacks(title).empty(), "no romhacks/ directory: nothing listed");
@@ -133,6 +156,7 @@ int main(int argc, char** argv) {
     std::error_code ec;
     fs::remove_all(dir, ec);
     test_scan(dir);
+    test_tours(dir);
     test_saves();
     test_standing(dir);
     if (g_failures) {
