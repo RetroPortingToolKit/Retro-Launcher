@@ -18677,15 +18677,15 @@ int run_direct_home(SDL_Window* window, UiScale& ui, const Theme& th, const Dire
 // The native review selector owns a fresh directory and uses the same Direct
 // session as the launcher. Requests are published atomically by the selector.
 // Ordinary sessions have no review directory and perform no file polling.
-struct TourReview {
+struct DirectReview {
     fs::path dir;
     std::uint64_t pause_on_field = 0;
     std::uint64_t next_poll = 0;
     std::uint64_t sequence = 0;
     bool started = false;
 
-    explicit TourReview(bool tour) {
-        if (const char* value = std::getenv("RETCOMM_TOUR_REVIEW_DIR"); tour && value && *value) {
+    DirectReview() {
+        if (const char* value = std::getenv("RETCOMM_TOUR_REVIEW_DIR"); value && *value) {
             const fs::path candidate = retro::corelink::utf8_path(value);
             std::ifstream setup(candidate / "start-field");
             if (candidate.is_absolute() && (setup >> pause_on_field) && pause_on_field)
@@ -18777,7 +18777,7 @@ int run_direct_play(SDL_Window* window, UiScale& ui, const DirectPlay& d, const 
                  d.args.core.string().c_str(), packaged ? " with package " : "",
                  packaged ? d.args.package.string().c_str() : "", session.string().c_str(),
                  saves.string().c_str());
-    TourReview review(args.exploration_tour);
+    DirectReview review;
     bool running = true;
     while (running && !play.finished()) {
         hub_sync_open_gamepads();
