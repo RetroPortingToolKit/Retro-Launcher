@@ -19147,14 +19147,27 @@ int main(int argc, char** argv) {
     // back into the logical 1280x800 this UI is written against.
     SDL_WindowFlags window_flags =
         SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    if (std::getenv("RETCOMM_TOUR_REVIEW_DIR") && std::getenv("RETCOMM_TOUR_REVIEW_HIDDEN"))
+    int width = 1280, height = 800;
+    if (std::getenv("RETCOMM_TOUR_REVIEW_DIR") && std::getenv("RETCOMM_TOUR_REVIEW_HIDDEN")) {
         window_flags |= SDL_WINDOW_HIDDEN;
+        if (const char* size = std::getenv("RETCOMM_TOUR_REVIEW_SIZE")) {
+            int w, h;
+            char trailing;
+            if (std::sscanf(size, "%dx%d%c", &w, &h, &trailing) != 2 ||
+                w < 320 || h < 240 || w > 4096 || h > 4096) {
+                std::fprintf(stderr, "Invalid hidden review size: %s\n", size);
+                return 1;
+            }
+            width = w;
+            height = h;
+        }
+    }
     #if defined(__ANDROID__)
     // Immersive: targetSdk 35+ draws edge-to-edge, so a windowed hub would sit
     // under the status and navigation bars.
     window_flags |= SDL_WINDOW_FULLSCREEN;
     #endif
-    SDL_Window* window = SDL_CreateWindow("Retro Launcher", 1280, 800, window_flags);
+    SDL_Window* window = SDL_CreateWindow("Retro Launcher", width, height, window_flags);
     if (!window) {
         std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
         return 1;
@@ -19238,7 +19251,8 @@ int main(int argc, char** argv) {
         const UiScale want = resolve_ui_scale(window, hub.cfg.ui_scale);
         if (want.px != ui.px) rebuild_hub_fonts(want.px);
         ui = want;
-        fit_window_to_display(window, ui);
+        if (!(window_flags & SDL_WINDOW_HIDDEN) || !std::getenv("RETCOMM_TOUR_REVIEW_SIZE"))
+            fit_window_to_display(window, ui);
         // Borderless fullscreen when the user last left it on; fit first so
         // Restore (Alt+Enter again) lands on a sane windowed size.
         if (hub.cfg.fullscreen) SDL_SetWindowFullscreen(window, true);
