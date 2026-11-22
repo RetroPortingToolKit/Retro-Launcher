@@ -124,8 +124,11 @@ public:
     bool finished() const { return finished_; }
     void shutdown();
 
-    std::uint64_t review_field() const { return link_.frames_done(); }
-    std::uint64_t review_granted() const { return link_.frames_granted(); }
+    std::uint64_t review_field() const {
+        const bool pending = companion_only_target_ && pause_companion_.frames_done() < companion_only_target_;
+        return link_.frames_done() + companion_only_fields_ - std::uint64_t(pending);
+    }
+    std::uint64_t review_granted() const { return link_.frames_granted() + companion_only_fields_; }
     bool review_ready() const { return link_.state() == corelink::LinkState::Ready && !picture_.empty(); }
     void review_pause(bool pause) { set_paused(pause); }
     bool review_paused() const { return paused(); }
@@ -207,6 +210,10 @@ private:
     bool companion_can_open_ = false;
     bool companion_sync_pending_ = false;
     bool companion_sync_sent_ = false;
+    bool companion_world_requested_ = false;
+    std::vector<std::uint8_t> companion_world_;
+    std::uint64_t companion_only_fields_ = 0;
+    std::uint64_t companion_only_target_ = 0;
     std::ofstream companion_inputs_;
     std::uint64_t companion_input_field_ = 0;
     std::uint64_t companion_input_start_ns_ = 0;

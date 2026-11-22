@@ -315,11 +315,29 @@ void PlaySession::service_pause_companion() {
 
     while (auto note = link_.poll_accessory_notify()) {
         const auto& bytes = note->bytes;
-        if (note->seat != 0 || note->slot != 1 || bytes.size() != 79 || bytes[0] != 1 || bytes[1] != 0)
+        if (note->seat != 0 || note->slot != 1 || bytes.size() < 3 || bytes[0] != 1)
             continue;
+        if (bytes[2] == 3) {
+            if (!companion_world_requested_) continue;
+            constexpr std::size_t chunk = 320 * 240 * 2 / 3;
+            if (bytes.size() == 4 + chunk && bytes[1] == 0 && bytes[3] < 3 &&
+                bytes[3] * chunk == companion_world_.size()) {
+                companion_world_.insert(companion_world_.end(), bytes.begin() + 4, bytes.end());
+                companion_world_requested_ = companion_world_.size() < 3 * chunk;
+            } else {
+                companion_world_.clear();
+                companion_world_requested_ = companion_visible_ = companion_sync_pending_ = false;
+                SDL_Log("retro-hub: could not read the OoT pause background");
+            }
+            continue;
+        }
+        if (bytes.size() != 79 || bytes[1] != 0) continue;
         companion_main_paused_ = bytes[2] == 0 && bytes[3] == 6;
         std::copy_n(bytes.begin() + 27, main_inventory_.size(), main_inventory_.begin());
-        if (!companion_main_paused_) companion_visible_ = false;
+        if (!companion_main_paused_) {
+            companion_world_.clear();
+            companion_world_requested_ = companion_visible_ = false;
+        }
     }
 
     pause_companion_.pump(0);
@@ -327,6 +345,9 @@ void PlaySession::service_pause_companion() {
         SDL_Log("retro-hub: Majora's Mask companion stopped: %s", pause_companion_.exit_reason().c_str());
         if (companion_ready_ || companion_visible_) companion_picture_.release();
         companion_visible_ = companion_ready_ = false;
+        if (companion_only_target_ && pause_companion_.frames_done() < companion_only_target_)
+            --companion_only_fields_;
+        companion_only_target_ = 0;
         pause_companion_.stop();
         return;
     }
@@ -630,6 +651,7 @@ void PlaySession::grant(std::uint64_t) {
 
 bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
     const auto requested = pads[0];
+    bool companion_only = false;
     if (companion_enabled_) {
         const bool toggle = pads[0].axes[RCORE_AXIS_RY] >= 16384;
         if (toggle && !companion_toggle_held_ && companion_main_paused_ && companion_ready_) {
@@ -639,9 +661,29 @@ bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
         companion_toggle_held_ = toggle;
         if (toggle && companion_main_paused_) pads[0].axes[RCORE_AXIS_RY] = 0;
         const std::uint8_t snapshot[] = {0};
-        if (companion_visible_) {
+        constexpr std::size_t chunk = 320 * 240 * 2 / 3;
+        const bool request_world = companion_visible_ && companion_world_.size() != 3 * chunk;
+        if (request_world) {
+            if (companion_world_requested_) return false;
+            const std::uint8_t request[] = {3};
+            if (!link_.send_accessory(0, 1, request, sizeof(request))) return false;
+            companion_world_requested_ = true;
+            pads[0] = {};
+            pads[0].struct_size = sizeof(rcore_pad);
+            pads[0].connected = 1;
+        } else if (companion_visible_) {
             if (!pause_companion_.can_grant()) return false;
             if (companion_sync_pending_) {
+                std::vector<std::uint8_t> packet(2 + chunk);
+                packet[0] = 4;
+                for (unsigned part = 0; part < 3; ++part) {
+                    packet[1] = static_cast<std::uint8_t>(part);
+                    std::copy_n(companion_world_.begin() + part * chunk, chunk, packet.begin() + 2);
+                    if (!pause_companion_.send_accessory(0, 1, packet.data(), packet.size())) {
+                        companion_visible_ = companion_sync_pending_ = false;
+                        return false;
+                    }
+                }
                 std::array<std::uint8_t, 49> update{};
                 update[0] = 2;
                 std::copy(companion_inventory_.begin(), companion_inventory_.end(), update.begin() + 1);
@@ -671,21 +713,29 @@ bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
 #else
             if (!pause_companion_.grant(pads)) return false;
 #endif
-            pads[0] = {};
-            pads[0].struct_size = sizeof(rcore_pad);
-            pads[0].connected = 1;
+            // The OoT pause state and its displayed picture are retained.
+            // Advance OoT here only to carry an equipment change across.
+            companion_only = !companion_equip_;
+            if (companion_only) {
+                ++companion_only_fields_;
+                companion_only_target_ = pause_companion_.frames_granted();
+            } else {
+                pads[0] = {};
+                pads[0].struct_size = sizeof(rcore_pad);
+                pads[0].connected = 1;
+            }
         }
         if (companion_equip_) {
             if (link_.send_accessory(0, 1, companion_equip_->data(), companion_equip_->size()))
                 companion_equip_.reset();
-        } else {
+        } else if (!companion_only && !request_world) {
             link_.send_accessory(0, 1, snapshot, sizeof(snapshot));
         }
     }
 #if defined(RETCOMM_LINK_PRESENTATION_SIZE)
-    const bool granted = link_.grant(pads, presentation_width_, presentation_height_);
+    const bool granted = companion_only || link_.grant(pads, presentation_width_, presentation_height_);
 #else
-    const bool granted = link_.grant(pads);
+    const bool granted = companion_only || link_.grant(pads);
 #endif
     if (granted && companion_inputs_.is_open() && companion_inputs_) {
         const auto field = ++companion_input_field_;
@@ -910,6 +960,7 @@ void PlaySession::tick(SDL_Window* window) {
     osd_.set_turbo(turbo_);
     if (link_.state() == corelink::LinkState::Ended) {
         if (audio_) SDL_PauseAudioStreamDevice(audio_);
+        if (companion_inputs_.is_open()) companion_inputs_.close();
         if (states_.busy()) states_.finish(false, false, "the game stopped");
         return;
     }
@@ -939,8 +990,9 @@ void PlaySession::draw() {
     // (hub_picture.hpp).
     // The overlay's own flat layer dims the picture; the older menu greys it.
     const bool grey = paused() && !overlay::enabled();
-    auto& active_picture = companion_visible_ && !companion_sync_pending_ ? companion_picture_ : picture_;
-    active_picture.draw(bg, grey ? IM_COL32(110, 110, 110, 255) : IM_COL32_WHITE);
+    const ImU32 tint = grey ? IM_COL32(110, 110, 110, 255) : IM_COL32_WHITE;
+    picture_.draw(bg, tint);
+    if (companion_visible_ && !companion_sync_pending_) companion_picture_.draw(bg, tint);
     switch (link_.state()) {
         case corelink::LinkState::Starting:
         case corelink::LinkState::Idle:
@@ -1660,9 +1712,25 @@ bool PlaySession::review_grant(const rcore_pad& pad) {
 
 std::string PlaySession::review_picture() {
     std::uint32_t width = 0, height = 0;
-    auto& active_picture = companion_visible_ && !companion_sync_pending_ ? companion_picture_ : picture_;
-    const auto pixels = active_picture.snapshot(width, height);
+    auto pixels = picture_.snapshot(width, height);
     if (pixels.empty()) return {};
+    if (companion_visible_ && !companion_sync_pending_) {
+        std::uint32_t menu_width = 0, menu_height = 0;
+        const auto menu = companion_picture_.snapshot(menu_width, menu_height);
+        if (!menu.empty()) {
+            const auto scaled_width = std::min(width, height * menu_width / menu_height);
+            const auto left = (width - scaled_width) / 2;
+            for (std::uint32_t y = 0; y < height; ++y) {
+                const auto src_y = y * menu_height / height;
+                for (std::uint32_t x = 0; x < scaled_width; ++x) {
+                    const auto src_x = x * menu_width / scaled_width;
+                    const auto src = 4 * (std::size_t(src_y) * menu_width + src_x);
+                    const auto dst = 4 * (std::size_t(y) * width + left + x);
+                    std::copy_n(menu.data() + src, 4, pixels.data() + dst);
+                }
+            }
+        }
+    }
     auto ppm = "P6\n" + std::to_string(width) + ' ' + std::to_string(height) + "\n255\n";
     ppm.reserve(ppm.size() + std::size_t(width) * height * 3);
     for (std::size_t i = 0; i + 3 < pixels.size(); i += 4)
@@ -1698,6 +1766,9 @@ void PlaySession::shutdown() {
     if (pause_companion_.state() != corelink::LinkState::Idle) pause_companion_.stop();
     if (companion_inputs_.is_open()) companion_inputs_.close();
     companion_input_field_ = 0;
+    companion_only_fields_ = companion_only_target_ = 0;
+    companion_world_.clear();
+    companion_world_requested_ = false;
     companion_picture_.release();
     finish_replay_preview();
     if (!base_workspace_.empty()) {
