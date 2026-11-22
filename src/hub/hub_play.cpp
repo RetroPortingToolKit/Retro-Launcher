@@ -315,8 +315,15 @@ void PlaySession::service_pause_companion() {
 
     while (auto note = link_.poll_accessory_notify()) {
         const auto& bytes = note->bytes;
-        if (note->seat != 0 || note->slot != 1 || bytes.size() < 3 || bytes[0] != 1)
+        if (note->seat != 0 || note->slot != 1 || bytes.size() < 2 || bytes[0] != 1)
             continue;
+        if (bytes.size() == 2) {
+            if (bytes[1] != 0 && companion_equip_in_flight_) {
+                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "retro-hub: OoT refused a companion equipment request");
+                companion_equip_in_flight_.reset();
+            }
+            continue;
+        }
         if (bytes[2] == 3) {
             if (!companion_world_requested_) continue;
             constexpr std::size_t chunk = 320 * 240 * 2 / 3;
@@ -332,11 +339,21 @@ void PlaySession::service_pause_companion() {
             continue;
         }
         if (bytes.size() != 79 || bytes[1] != 0) continue;
+        if (companion_equip_in_flight_ && bytes[4] == 0 &&
+            bytes[10] == (*companion_equip_in_flight_)[1]) {
+            const auto& equipment = *companion_equip_in_flight_;
+            SDL_Log("retro-hub: OoT %s companion item %u on C Button %u",
+                    bytes[11] == 1 ? "equipped" : "declined",
+                    unsigned(equipment[4]), unsigned(equipment[2]));
+            companion_equip_in_flight_.reset();
+        }
         companion_main_paused_ = bytes[2] == 0 && bytes[3] == 6;
         std::copy_n(bytes.begin() + 27, main_inventory_.size(), main_inventory_.begin());
         if (!companion_main_paused_) {
             companion_world_.clear();
             companion_world_requested_ = companion_visible_ = false;
+            companion_equips_.clear();
+            companion_equip_in_flight_.reset();
         }
     }
 
@@ -345,6 +362,8 @@ void PlaySession::service_pause_companion() {
         SDL_Log("retro-hub: Majora's Mask companion stopped: %s", pause_companion_.exit_reason().c_str());
         if (companion_ready_ || companion_visible_) companion_picture_.release();
         companion_visible_ = companion_ready_ = false;
+        companion_equips_.clear();
+        companion_equip_in_flight_.reset();
         if (companion_only_target_ && pause_companion_.frames_done() < companion_only_target_)
             --companion_only_fields_;
         companion_only_target_ = 0;
@@ -372,7 +391,7 @@ void PlaySession::service_pause_companion() {
             if (companion_visible_ && open && item != 0xff &&
                 (item != companion_items_[button] || slot != companion_slots_[button])) {
                 if (++companion_ticket_ == 0) ++companion_ticket_;
-                companion_equip_ = {1, companion_ticket_, std::uint8_t(button + 1), slot, item};
+                companion_equips_.push_back({1, companion_ticket_, std::uint8_t(button + 1), slot, item});
             }
             companion_items_[button] = item;
             companion_slots_[button] = slot;
@@ -714,8 +733,8 @@ bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
             if (!pause_companion_.grant(pads)) return false;
 #endif
             // The OoT pause state and its displayed picture are retained.
-            // Advance OoT here only to carry an equipment change across.
-            companion_only = !companion_equip_;
+            // A sent request may need several fields to reach a pause update.
+            companion_only = companion_equips_.empty() && !companion_equip_in_flight_;
             if (companion_only) {
                 ++companion_only_fields_;
                 companion_only_target_ = pause_companion_.frames_granted();
@@ -725,11 +744,21 @@ bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
                 pads[0].connected = 1;
             }
         }
-        if (companion_equip_) {
-            if (link_.send_accessory(0, 1, companion_equip_->data(), companion_equip_->size()))
-                companion_equip_.reset();
-        } else if (!companion_only && !request_world) {
-            link_.send_accessory(0, 1, snapshot, sizeof(snapshot));
+        if (!companion_only && !request_world) {
+            if (!companion_equip_in_flight_ && !companion_equips_.empty()) {
+                const auto& equipment = companion_equips_.front();
+                if (link_.send_accessory(0, 1, equipment.data(), equipment.size())) {
+                    companion_equip_in_flight_ = equipment;
+                    companion_equips_.pop_front();
+                }
+            } else {
+                link_.send_accessory(0, 1, snapshot, sizeof(snapshot));
+            }
+            if (companion_equip_in_flight_ || !companion_equips_.empty()) {
+                pads[0] = {};
+                pads[0].struct_size = sizeof(rcore_pad);
+                pads[0].connected = 1;
+            }
         }
     }
 #if defined(RETCOMM_LINK_PRESENTATION_SIZE)
@@ -1767,6 +1796,8 @@ void PlaySession::shutdown() {
     if (companion_inputs_.is_open()) companion_inputs_.close();
     companion_input_field_ = 0;
     companion_only_fields_ = companion_only_target_ = 0;
+    companion_equips_.clear();
+    companion_equip_in_flight_.reset();
     companion_world_.clear();
     companion_world_requested_ = false;
     companion_picture_.release();

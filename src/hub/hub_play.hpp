@@ -35,6 +35,7 @@
 #include <SDL3/SDL.h>
 
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <array>
@@ -223,7 +224,8 @@ private:
     std::array<std::uint8_t, 3> companion_items_{};
     std::array<std::uint8_t, 3> companion_slots_{};
     std::uint8_t companion_ticket_ = 0;
-    std::optional<std::array<std::uint8_t, 5>> companion_equip_;
+    std::deque<std::array<std::uint8_t, 5>> companion_equips_;
+    std::optional<std::array<std::uint8_t, 5>> companion_equip_in_flight_;
     PlayArgs args_;
     fs::path base_workspace_;
     std::uint32_t presentation_width_ = 0, presentation_height_ = 0;
