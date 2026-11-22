@@ -52,3 +52,10 @@ qualify its file-state support on the intended route. The runtime's
 The frontend builds and protocol tests cover control/status and replay startup.
 Visual menu layout, audio-device output and physical-controller use need a
 hands-on check; headless protocol tests do not establish those behaviors.
+
+Gameplay diagnostics in Mods also records the local OoT pause companion.
+These input traces are in `replays/diagnostics` and the session log names
+the trace. They record the mapped controller before the launcher routes
+it to either inventory, together with the window size and field timing.
+Use the same review scenario, build, ROMs, and window size when replaying
+the trace with the title's TCP controller tool.

@@ -36,6 +36,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <array>
 #include <map>
 #include <optional>
@@ -206,6 +207,9 @@ private:
     bool companion_can_open_ = false;
     bool companion_sync_pending_ = false;
     bool companion_sync_sent_ = false;
+    std::ofstream companion_inputs_;
+    std::uint64_t companion_input_field_ = 0;
+    std::uint64_t companion_input_start_ns_ = 0;
     std::array<std::uint8_t, 61> companion_inventory_map_{};
     std::array<std::uint8_t, 40> main_inventory_{};
     std::array<std::uint8_t, 48> companion_inventory_{};

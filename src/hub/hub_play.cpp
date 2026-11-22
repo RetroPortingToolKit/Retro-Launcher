@@ -289,6 +289,24 @@ bool PlaySession::start_pause_companion(corelink::LaunchSpec& main_spec, std::st
     companion_picture_.set_style(args_.picture);
     main_spec.extra_args.push_back("--companion-menu");
     companion_enabled_ = true;
+    // This session routes the owner's controls through two runners. The
+    // runner's movie sees only the forwarded controls, after C-Up and the
+    // inventory inputs have been removed from the main pad.
+    diagnostics_pending_ = false;
+    if (args_.record_gameplay_diagnostics) {
+        const auto directory = replays_dir_ / "diagnostics";
+        fs::create_directories(directory, ec);
+        companion_input_start_ns_ = SDL_GetTicksNS();
+        const auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
+        const auto path = directory / ("companion-" + std::to_string(stamp) + ".tsv");
+        if (!ec) companion_inputs_.open(path, std::ios::out | std::ios::binary);
+        if (companion_inputs_.is_open() && companion_inputs_) {
+            companion_inputs_ << "field\tbuttons\tlx\tly\trx\try\twidth\theight\tmenu\telapsed_ns\n";
+            SDL_Log("retro-hub: companion diagnostics %s", corelink::path_utf8(path).c_str());
+        } else {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "retro-hub: could not open companion diagnostics");
+        }
+    }
     return true;
 }
 
@@ -611,6 +629,7 @@ void PlaySession::grant(std::uint64_t) {
 }
 
 bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
+    const auto requested = pads[0];
     if (companion_enabled_) {
         const bool toggle = pads[0].axes[RCORE_AXIS_RY] >= 16384;
         if (toggle && !companion_toggle_held_ && companion_main_paused_ && companion_ready_) {
@@ -664,10 +683,21 @@ bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
         }
     }
 #if defined(RETCOMM_LINK_PRESENTATION_SIZE)
-    return link_.grant(pads, presentation_width_, presentation_height_);
+    const bool granted = link_.grant(pads, presentation_width_, presentation_height_);
 #else
-    return link_.grant(pads);
+    const bool granted = link_.grant(pads);
 #endif
+    if (granted && companion_inputs_.is_open() && companion_inputs_) {
+        const auto field = ++companion_input_field_;
+        companion_inputs_ << field << '\t' << requested.buttons << '\t'
+            << requested.axes[RCORE_AXIS_LX] << '\t' << requested.axes[RCORE_AXIS_LY] << '\t'
+            << requested.axes[RCORE_AXIS_RX] << '\t' << requested.axes[RCORE_AXIS_RY] << '\t'
+            << presentation_width_ << '\t' << presentation_height_ << '\t'
+            << (companion_visible_ && !companion_sync_pending_ ? "mm" : "oot") << '\t'
+            << SDL_GetTicksNS() - companion_input_start_ns_ << '\n';
+        if (field == 1 || field % 120 == 0) companion_inputs_.flush();
+    }
+    return granted;
 }
 
 // Turbo: grant again as soon as a frame is done, for most of a hub frame, and
@@ -1666,6 +1696,8 @@ void PlaySession::shutdown() {
                 static_cast<unsigned long long>(gpu_stats.refused));
     if (link_.state() != corelink::LinkState::Idle) link_.stop();
     if (pause_companion_.state() != corelink::LinkState::Idle) pause_companion_.stop();
+    if (companion_inputs_.is_open()) companion_inputs_.close();
+    companion_input_field_ = 0;
     companion_picture_.release();
     finish_replay_preview();
     if (!base_workspace_.empty()) {
