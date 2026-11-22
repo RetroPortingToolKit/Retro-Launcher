@@ -146,6 +146,9 @@ private:
     void note_frames(std::uint64_t now);
     void pump_audio();
     void upload_frame();
+    bool start_pause_companion(corelink::LaunchSpec& main_spec, std::string* error);
+    void service_pause_companion();
+    bool grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]);
     void set_paused(bool paused);
     // A match never pauses: every peer runs on (recomp-ai-rules NETPLAY.md §6).
     bool paused() const { return !netplay_ && menu_open_; }
@@ -194,6 +197,17 @@ private:
     void stop_vru();
 
     corelink::CoreLink link_;
+    corelink::CoreLink pause_companion_;
+    bool companion_enabled_ = false;
+    bool companion_ready_ = false;
+    bool companion_visible_ = false;
+    bool companion_main_paused_ = false;
+    bool companion_toggle_held_ = false;
+    bool companion_can_open_ = false;
+    std::array<std::uint8_t, 3> companion_items_{};
+    std::array<std::uint8_t, 3> companion_slots_{};
+    std::uint8_t companion_ticket_ = 0;
+    std::optional<std::array<std::uint8_t, 5>> companion_equip_;
     PlayArgs args_;
     fs::path base_workspace_;
     std::uint32_t presentation_width_ = 0, presentation_height_ = 0;
@@ -205,6 +219,7 @@ private:
 
     // The core's frame, scaled as args_.picture says.
     Picture picture_;
+    Picture companion_picture_;
     GpuFrames gpu_frames_;
     std::uint64_t picture_frame_ = 0;
 

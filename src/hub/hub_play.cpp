@@ -231,12 +231,119 @@ bool PlaySession::start(const PlayArgs& args, const fs::path& runner, const fs::
     spec.initial_pads[0].connected = args.vru_seat[0] ? 0 : 1;
     runner_log_ = session_dir / "runner.log";
 
+    if (!start_pause_companion(spec, error)) {
+        shutdown();
+        return false;
+    }
+
     if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO)) {
         // No audio device is not fatal: pacing falls back to 60 Hz.
         SDL_Log("retro-hub: no audio (%s); the game runs silent", SDL_GetError());
     }
     launch_spec_=spec;
-    return link_.start(spec, error);
+    if (link_.start(spec, error)) return true;
+    shutdown();
+    return false;
+}
+
+bool PlaySession::start_pause_companion(corelink::LaunchSpec& main_spec, std::string* error) {
+    const fs::path title_dir = main_spec.title_dir / "pause-companion";
+    const fs::path rom = title_dir / "rom.z64";
+    std::error_code ec;
+    if (!fs::is_regular_file(rom, ec)) return true;
+    const fs::path modules = main_spec.core.parent_path() / "pause-companion";
+    const fs::path core = modules / main_spec.core.filename();
+    const fs::path package = modules / ("worker_game" + main_spec.core.extension().string());
+    if (netplay_ || !fs::is_regular_file(core, ec) || !fs::is_regular_file(package, ec)) {
+        if (error) *error = netplay_ ? "The Majora's Mask companion needs a local game."
+                                    : "The core and package for the Majora's Mask companion are missing.";
+        return false;
+    }
+
+    corelink::LaunchSpec worker;
+    worker.runner = main_spec.runner;
+    worker.core = core;
+    worker.package = corelink::path_utf8(package);
+    worker.rom = corelink::path_utf8(rom);
+    worker.title_dir = title_dir;
+    worker.session_dir = main_spec.session_dir / "pause-companion";
+    worker.options = main_spec.options;
+    worker.options["system.romhack"] = "";
+    worker.options["video.aspect"] = "original";
+    worker.options["video.present_pipeline"] = "off";
+    worker.extra_args = {"--companion-menu"};
+    worker.initial_pads[0].struct_size = sizeof(rcore_pad);
+    worker.initial_pads[0].connected = 1;
+    fs::create_directories(worker.session_dir, ec);
+    if (ec || !pause_companion_.start(worker, error)) {
+        if (ec && error) *error = ec.message();
+        return false;
+    }
+    companion_picture_.set_style(args_.picture);
+    main_spec.extra_args.push_back("--companion-menu");
+    companion_enabled_ = true;
+    return true;
+}
+
+void PlaySession::service_pause_companion() {
+    if (!companion_enabled_) return;
+
+    while (auto note = link_.poll_accessory_notify()) {
+        const auto& bytes = note->bytes;
+        if (note->seat == 0 && note->slot == 1 && bytes.size() >= 4 && bytes[0] == 1)
+            companion_main_paused_ = bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 6;
+    }
+
+    pause_companion_.pump(0);
+    if (pause_companion_.state() == corelink::LinkState::Ended) {
+        SDL_Log("retro-hub: Majora's Mask companion stopped: %s", pause_companion_.exit_reason().c_str());
+        if (companion_ready_ || companion_visible_) companion_picture_.release();
+        companion_visible_ = companion_ready_ = false;
+        pause_companion_.stop();
+        return;
+    }
+    while (auto note = pause_companion_.poll_accessory_notify()) {
+        const auto& bytes = note->bytes;
+        if (note->seat != 0 || note->slot != 1 || bytes.size() != 16 || bytes[0] != 1 || bytes[1] != 0)
+            continue;
+        const bool open = bytes[2] == 0 && bytes[3] == 6;
+        companion_can_open_ = bytes[3] == 0 && bytes[14] == 0 && bytes[15] == 0;
+        for (unsigned button = 0; button < 3; ++button) {
+            const auto item = bytes[7 + button];
+            const auto slot = bytes[11 + button];
+            if (companion_visible_ && open && item != 0xff &&
+                (item != companion_items_[button] || slot != companion_slots_[button])) {
+                if (++companion_ticket_ == 0) ++companion_ticket_;
+                companion_equip_ = {1, companion_ticket_, std::uint8_t(button + 1), slot, item};
+            }
+            companion_items_[button] = item;
+            companion_slots_[button] = slot;
+        }
+        if (!open) companion_visible_ = false;
+        if (open && !companion_ready_)
+            SDL_Log("retro-hub: original Majora's Mask pause menu ready");
+        companion_ready_ = open;
+    }
+    if (pause_companion_.take_frame()) {
+        const auto* frame = pause_companion_.frame_info();
+        if (frame && frame->width && frame->height && frame->pixel_format == RCORE_PIXEL_RGBA8) {
+            companion_picture_.upload(pause_companion_.frame_pixels(), frame->width, frame->height,
+                                      frame->aspect_num, frame->aspect_den);
+        }
+    }
+    if (!companion_ready_ && pause_companion_.can_grant()) {
+        rcore_pad pads[RCORE_MAX_SEATS]{};
+        pads[0].struct_size = sizeof(rcore_pad);
+        pads[0].connected = 1;
+        if (companion_can_open_) pads[0].buttons = RCORE_PAD_START;
+        const std::uint8_t snapshot[] = {0};
+        pause_companion_.send_accessory(0, 1, snapshot, sizeof(snapshot));
+#if defined(RETCOMM_LINK_PRESENTATION_SIZE)
+        pause_companion_.grant(pads, presentation_width_, presentation_height_);
+#else
+        pause_companion_.grant(pads);
+#endif
+    }
 }
 
 bool PlaySession::handle_event(const SDL_Event& e) {
@@ -481,10 +588,40 @@ void PlaySession::grant(std::uint64_t) {
             p.connected = connected;
         }
     }
+    grant_gameplay(pads);
+}
+
+bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
+    if (companion_enabled_) {
+        const bool toggle = pads[0].axes[RCORE_AXIS_RY] >= 16384;
+        if (toggle && !companion_toggle_held_ && companion_main_paused_ && companion_ready_)
+            companion_visible_ = !companion_visible_;
+        companion_toggle_held_ = toggle;
+        if (toggle && companion_main_paused_) pads[0].axes[RCORE_AXIS_RY] = 0;
+        const std::uint8_t snapshot[] = {0};
+        if (companion_visible_) {
+            if (!pause_companion_.can_grant()) return false;
+            pause_companion_.send_accessory(0, 1, snapshot, sizeof(snapshot));
 #if defined(RETCOMM_LINK_PRESENTATION_SIZE)
-    link_.grant(pads, presentation_width_, presentation_height_);
+            if (!pause_companion_.grant(pads, presentation_width_, presentation_height_)) return false;
 #else
-    link_.grant(pads);
+            if (!pause_companion_.grant(pads)) return false;
+#endif
+            pads[0] = {};
+            pads[0].struct_size = sizeof(rcore_pad);
+            pads[0].connected = 1;
+        }
+        if (companion_equip_) {
+            if (link_.send_accessory(0, 1, companion_equip_->data(), companion_equip_->size()))
+                companion_equip_.reset();
+        } else {
+            link_.send_accessory(0, 1, snapshot, sizeof(snapshot));
+        }
+    }
+#if defined(RETCOMM_LINK_PRESENTATION_SIZE)
+    return link_.grant(pads, presentation_width_, presentation_height_);
+#else
+    return link_.grant(pads);
 #endif
 }
 
@@ -587,7 +724,8 @@ void PlaySession::grant_if_due() {
 }
 
 void PlaySession::pump_audio() {
-    const std::uint32_t hz = link_.audio_rate();
+    auto& active_link = companion_visible_ ? pause_companion_ : link_;
+    const std::uint32_t hz = active_link.audio_rate();
     if (hz && hz != audio_hz_ && SDL_WasInit(SDL_INIT_AUDIO)) {
         const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, static_cast<int>(hz)};
         if (!audio_) {
@@ -606,7 +744,7 @@ void PlaySession::pump_audio() {
     }
     audio_buf_.resize(4096 * 2);
     for (;;) {
-        const std::size_t n = link_.drain_audio(audio_buf_.data(), 4096);
+        const std::size_t n = active_link.drain_audio(audio_buf_.data(), 4096);
         if (!n) break;
         if (!audio_) continue;
         if (!turbo_) SDL_PutAudioStreamData(audio_, audio_buf_.data(), static_cast<int>(n * 4));
@@ -685,6 +823,7 @@ void PlaySession::tick(SDL_Window* window) {
     presentation_width_ = width > 0 && height > 0 ? static_cast<std::uint32_t>(width) : 0;
     presentation_height_ = width > 0 && height > 0 ? static_cast<std::uint32_t>(height) : 0;
     link_.pump(0);
+    service_pause_companion();
     const bool ready = link_.state() == corelink::LinkState::Ready;
     if (ready) poll_host_combos();
     if (ready && vru_.seat >= 0) service_vru();
@@ -725,7 +864,8 @@ void PlaySession::draw() {
     // (hub_picture.hpp).
     // The overlay's own flat layer dims the picture; the older menu greys it.
     const bool grey = paused() && !overlay::enabled();
-    picture_.draw(bg, grey ? IM_COL32(110, 110, 110, 255) : IM_COL32_WHITE);
+    auto& active_picture = companion_visible_ ? companion_picture_ : picture_;
+    active_picture.draw(bg, grey ? IM_COL32(110, 110, 110, 255) : IM_COL32_WHITE);
     switch (link_.state()) {
         case corelink::LinkState::Starting:
         case corelink::LinkState::Idle:
@@ -1440,16 +1580,13 @@ bool PlaySession::review_grant(const rcore_pad& pad) {
     rcore_pad pads[RCORE_MAX_SEATS]{};
     for (auto& seat : pads) seat.struct_size = sizeof(rcore_pad);
     pads[0] = pad;
-#if defined(RETCOMM_LINK_PRESENTATION_SIZE)
-    return link_.grant(pads, presentation_width_, presentation_height_);
-#else
-    return link_.grant(pads);
-#endif
+    return grant_gameplay(pads);
 }
 
 std::string PlaySession::review_picture() {
     std::uint32_t width = 0, height = 0;
-    const auto pixels = picture_.snapshot(width, height);
+    auto& active_picture = companion_visible_ ? companion_picture_ : picture_;
+    const auto pixels = active_picture.snapshot(width, height);
     if (pixels.empty()) return {};
     auto ppm = "P6\n" + std::to_string(width) + ' ' + std::to_string(height) + "\n255\n";
     ppm.reserve(ppm.size() + std::size_t(width) * height * 3);
@@ -1483,6 +1620,8 @@ void PlaySession::shutdown() {
                 static_cast<unsigned long long>(gpu_stats.releases),
                 static_cast<unsigned long long>(gpu_stats.refused));
     if (link_.state() != corelink::LinkState::Idle) link_.stop();
+    if (pause_companion_.state() != corelink::LinkState::Idle) pause_companion_.stop();
+    companion_picture_.release();
     finish_replay_preview();
     if (!base_workspace_.empty()) {
         std::error_code ec;
