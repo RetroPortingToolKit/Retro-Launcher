@@ -204,6 +204,11 @@ private:
     bool companion_main_paused_ = false;
     bool companion_toggle_held_ = false;
     bool companion_can_open_ = false;
+    bool companion_sync_pending_ = false;
+    bool companion_sync_sent_ = false;
+    std::array<std::uint8_t, 61> companion_inventory_map_{};
+    std::array<std::uint8_t, 40> main_inventory_{};
+    std::array<std::uint8_t, 48> companion_inventory_{};
     std::array<std::uint8_t, 3> companion_items_{};
     std::array<std::uint8_t, 3> companion_slots_{};
     std::uint8_t companion_ticket_ = 0;

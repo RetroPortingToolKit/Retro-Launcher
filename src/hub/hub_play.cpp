@@ -259,6 +259,13 @@ bool PlaySession::start_pause_companion(corelink::LaunchSpec& main_spec, std::st
                                     : "The core and package for the Majora's Mask companion are missing.";
         return false;
     }
+    std::ifstream inventory_map(title_dir / "inventory.bin", std::ios::binary);
+    if (!inventory_map.read(reinterpret_cast<char*>(companion_inventory_map_.data()),
+                            companion_inventory_map_.size()) ||
+        inventory_map.peek() != std::char_traits<char>::eof()) {
+        if (error) *error = "The Majora's Mask companion inventory mapping is incomplete.";
+        return false;
+    }
 
     corelink::LaunchSpec worker;
     worker.runner = main_spec.runner;
@@ -290,8 +297,11 @@ void PlaySession::service_pause_companion() {
 
     while (auto note = link_.poll_accessory_notify()) {
         const auto& bytes = note->bytes;
-        if (note->seat == 0 && note->slot == 1 && bytes.size() >= 4 && bytes[0] == 1)
-            companion_main_paused_ = bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 6;
+        if (note->seat != 0 || note->slot != 1 || bytes.size() != 79 || bytes[0] != 1 || bytes[1] != 0)
+            continue;
+        companion_main_paused_ = bytes[2] == 0 && bytes[3] == 6;
+        std::copy_n(bytes.begin() + 27, main_inventory_.size(), main_inventory_.begin());
+        if (!companion_main_paused_) companion_visible_ = false;
     }
 
     pause_companion_.pump(0);
@@ -304,8 +314,17 @@ void PlaySession::service_pause_companion() {
     }
     while (auto note = pause_companion_.poll_accessory_notify()) {
         const auto& bytes = note->bytes;
-        if (note->seat != 0 || note->slot != 1 || bytes.size() != 16 || bytes[0] != 1 || bytes[1] != 0)
+        if (note->seat != 0 || note->slot != 1 || bytes.empty() || bytes[0] != 1)
             continue;
+        if (companion_sync_sent_) {
+            companion_sync_pending_ = companion_sync_sent_ = false;
+            if (bytes.size() != 64 || bytes[1] != 0) {
+                companion_visible_ = false;
+                SDL_Log("retro-hub: Majora's Mask companion could not update the inventory");
+            }
+        }
+        if (bytes.size() != 64 || bytes[1] != 0) continue;
+        std::copy_n(bytes.begin() + 16, companion_inventory_.size(), companion_inventory_.begin());
         const bool open = bytes[2] == 0 && bytes[3] == 6;
         companion_can_open_ = bytes[3] == 0 && bytes[14] == 0 && bytes[15] == 0;
         for (unsigned button = 0; button < 3; ++button) {
@@ -594,14 +613,40 @@ void PlaySession::grant(std::uint64_t) {
 bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
     if (companion_enabled_) {
         const bool toggle = pads[0].axes[RCORE_AXIS_RY] >= 16384;
-        if (toggle && !companion_toggle_held_ && companion_main_paused_ && companion_ready_)
+        if (toggle && !companion_toggle_held_ && companion_main_paused_ && companion_ready_) {
             companion_visible_ = !companion_visible_;
+            companion_sync_pending_ = companion_visible_;
+        }
         companion_toggle_held_ = toggle;
         if (toggle && companion_main_paused_) pads[0].axes[RCORE_AXIS_RY] = 0;
         const std::uint8_t snapshot[] = {0};
         if (companion_visible_) {
             if (!pause_companion_.can_grant()) return false;
-            pause_companion_.send_accessory(0, 1, snapshot, sizeof(snapshot));
+            if (companion_sync_pending_) {
+                std::array<std::uint8_t, 49> update{};
+                update[0] = 2;
+                std::copy(companion_inventory_.begin(), companion_inventory_.end(), update.begin() + 1);
+                // The ROM preparer supplies the stock slot and the native MM ID.
+                // Retain MM-only items, and reflect possession and ammunition for shared items.
+                for (unsigned slot = 0; slot < 24; ++slot) {
+                    const auto source = companion_inventory_map_[slot * 2];
+                    if (source >= 24) continue;
+                    const auto id = companion_inventory_map_[slot * 2 + 1];
+                    const auto item = main_inventory_[source];
+                    auto& target = update[1 + slot];
+                    target = item == 0xff ? 0xff : id;
+                    if (id == 0x12 && item >= 0x14 && item <= 0x20)
+                        target = companion_inventory_map_[48 + item - 0x14];
+                    if (source < 16) update[25 + slot] = main_inventory_[24 + source];
+                }
+                if (!pause_companion_.send_accessory(0, 1, update.data(), update.size())) {
+                    companion_visible_ = companion_sync_pending_ = false;
+                    return false;
+                }
+                companion_sync_sent_ = true;
+            } else {
+                pause_companion_.send_accessory(0, 1, snapshot, sizeof(snapshot));
+            }
 #if defined(RETCOMM_LINK_PRESENTATION_SIZE)
             if (!pause_companion_.grant(pads, presentation_width_, presentation_height_)) return false;
 #else
@@ -864,7 +909,7 @@ void PlaySession::draw() {
     // (hub_picture.hpp).
     // The overlay's own flat layer dims the picture; the older menu greys it.
     const bool grey = paused() && !overlay::enabled();
-    auto& active_picture = companion_visible_ ? companion_picture_ : picture_;
+    auto& active_picture = companion_visible_ && !companion_sync_pending_ ? companion_picture_ : picture_;
     active_picture.draw(bg, grey ? IM_COL32(110, 110, 110, 255) : IM_COL32_WHITE);
     switch (link_.state()) {
         case corelink::LinkState::Starting:
@@ -1585,7 +1630,7 @@ bool PlaySession::review_grant(const rcore_pad& pad) {
 
 std::string PlaySession::review_picture() {
     std::uint32_t width = 0, height = 0;
-    auto& active_picture = companion_visible_ ? companion_picture_ : picture_;
+    auto& active_picture = companion_visible_ && !companion_sync_pending_ ? companion_picture_ : picture_;
     const auto pixels = active_picture.snapshot(width, height);
     if (pixels.empty()) return {};
     auto ppm = "P6\n" + std::to_string(width) + ' ' + std::to_string(height) + "\n255\n";
