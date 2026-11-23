@@ -278,6 +278,7 @@ bool PlaySession::start_pause_companion(corelink::LaunchSpec& main_spec, std::st
     worker.options["system.romhack"] = "";
     worker.options["video.present_pipeline"] = "off";
     worker.options["video.aspect"] = "original";
+    worker.env.push_back("N64LLR_HDR_OSD=0");
     worker.extra_args = {"--companion-menu"};
     worker.initial_pads[0].struct_size = sizeof(rcore_pad);
     worker.initial_pads[0].connected = 1;
@@ -300,7 +301,7 @@ bool PlaySession::start_pause_companion(corelink::LaunchSpec& main_spec, std::st
         const auto path = directory / ("companion-" + std::to_string(stamp) + ".tsv");
         if (!ec) companion_inputs_.open(path, std::ios::out | std::ios::binary);
         if (companion_inputs_.is_open() && companion_inputs_) {
-            companion_inputs_ << "field\tbuttons\tlx\tly\trx\try\twidth\theight\tmenu\telapsed_ns\n";
+            companion_inputs_ << "field\tbuttons\tlx\tly\trx\try\twidth\theight\tmenu\telapsed_ns\toot_pause\n";
             SDL_Log("retro-hub: companion diagnostics %s", corelink::path_utf8(path).c_str());
         } else {
             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "retro-hub: could not open companion diagnostics");
@@ -347,7 +348,8 @@ void PlaySession::service_pause_companion() {
             companion_equip_in_flight_.reset();
             companion_sync_pending_ = companion_visible_;
         }
-        companion_main_paused_ = bytes[2] == 0 && bytes[3] == 6;
+        companion_pause_state_ = static_cast<std::uint16_t>((bytes[2] << 8) | bytes[3]);
+        companion_main_paused_ = companion_pause_state_ == 6;
         std::copy_n(bytes.begin() + 12, main_special_.size(), main_special_.begin());
         std::copy_n(bytes.begin() + 21, main_items_.size(), main_items_.begin());
         std::copy_n(bytes.begin() + 24, main_slots_.size(), main_slots_.begin());
@@ -355,6 +357,7 @@ void PlaySession::service_pause_companion() {
         if (!companion_main_paused_) {
             companion_world_.clear();
             companion_world_requested_ = companion_visible_ = false;
+            if (companion_pause_state_ == 0) companion_resume_pending_ = false;
             companion_equips_.clear();
             companion_equip_in_flight_.reset();
         }
@@ -376,14 +379,17 @@ void PlaySession::service_pause_companion() {
         const auto& bytes = note->bytes;
         if (note->seat != 0 || note->slot != 1 || bytes.empty() || bytes[0] != 1)
             continue;
+        constexpr size_t old_snapshot_bytes = 72;
+        constexpr size_t sprite_snapshot_bytes = old_snapshot_bytes + 8;
+        const bool valid = (bytes.size() == old_snapshot_bytes || bytes.size() == sprite_snapshot_bytes) && bytes[1] == 0;
         if (companion_sync_sent_) {
             companion_sync_pending_ = companion_sync_sent_ = false;
-            if (bytes.size() != 72 || bytes[1] != 0) {
+            if (!valid) {
                 companion_visible_ = false;
                 SDL_Log("retro-hub: Majora's Mask companion could not update the inventory");
             }
         }
-        if (bytes.size() != 72 || bytes[1] != 0) continue;
+        if (!valid) continue;
         std::copy_n(bytes.begin() + 16, companion_inventory_.size(), companion_inventory_.begin());
         const bool open = bytes[2] == 0 && bytes[3] == 6;
         companion_can_open_ = bytes[3] == 0 && bytes[14] == 0 && bytes[15] == 0;
@@ -400,6 +406,39 @@ void PlaySession::service_pause_companion() {
             }
         }
         companion_equipping_ = open && equipping;
+        companion_sprite_protocol_ = bytes.size() == sprite_snapshot_bytes;
+        companion_panel_publish_ = {5};
+        if (companion_sprite_protocol_ && companion_equipping_ && bytes[66] == 0 && bytes[67] < 0x50 && bytes[71] < 3) {
+            const auto read_s16 = [&bytes](size_t offset) {
+                return int(static_cast<std::int16_t>((bytes[offset] << 8) | bytes[offset + 1]));
+            };
+            const auto item = bytes[67];
+            const int button = bytes[71];
+            const int x = read_s16(72);
+            const int y = read_s16(74);
+            if (companion_flight_item_ != item) {
+                companion_flight_origin_ = {x, y};
+                companion_flight_item_ = item;
+            }
+            const auto [start_x, start_y] = companion_flight_origin_;
+            const int dx = 660 + 240 * button - start_x;
+            const int dy = (button == 1 ? 920 : 1100) - start_y;
+            const auto length = std::int64_t(dx) * dx + std::int64_t(dy) * dy;
+            const auto distance = std::int64_t(x - start_x) * dx + std::int64_t(y - start_y) * dy;
+            const int progress = length ? int(std::clamp(distance, std::int64_t(0), length) * 255 / length) : 0;
+            // The native OoT icons sit a few authored pixels inside the MM
+            // endpoints. Ease to those coordinates over the final flight.
+            const int icon_x = 160 + x / 10 + (1 - button * 2) * progress / 255;
+            const int icon_y = 120 - y / 10 + (button == 1 ? 6 : 8) * progress / 255;
+            const int size = std::clamp(read_s16(78) / 10, 1, 64);
+            if (icon_x >= 0 && icon_x + size <= 320 && icon_y >= 0 && icon_y + size <= 240) {
+                companion_panel_publish_ = {5, std::uint8_t(icon_x >> 8), std::uint8_t(icon_x),
+                    std::uint8_t(icon_y >> 8), std::uint8_t(icon_y), item, std::uint8_t(size),
+                    std::uint8_t(std::clamp(read_s16(76), 0, 255)), std::uint8_t(progress)};
+            }
+        } else {
+            companion_flight_item_ = 0xff;
+        }
         if (!open) companion_visible_ = false;
         if (open && !companion_ready_)
             SDL_Log("retro-hub: original Majora's Mask pause menu ready");
@@ -688,12 +727,14 @@ bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
     bool companion_only = false;
     if (companion_enabled_) {
         const bool toggle = pads[0].axes[RCORE_AXIS_RY] >= 16384;
-        if (toggle && !companion_toggle_held_ && companion_main_paused_ && companion_ready_) {
+        if (toggle && !companion_toggle_held_ && companion_main_paused_ && companion_ready_ &&
+            !companion_resume_pending_) {
             companion_visible_ = !companion_visible_;
             companion_sync_pending_ = companion_visible_;
             companion_panel_.clear();
         }
         if (companion_visible_ && (pads[0].buttons & RCORE_PAD_START)) {
+            companion_resume_pending_ = true;
             companion_visible_ = companion_sync_pending_ = false;
             companion_panel_.clear();
         }
@@ -805,7 +846,7 @@ bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
             }
         }
         if (!companion_only && !request_world) {
-            if (!companion_visible_ && companion_panel_published_) {
+            if (!companion_visible_ && companion_panel_published_ && !companion_resume_pending_) {
                 const std::uint8_t dismiss[] = {6};
                 if (!link_.send_accessory(0, 1, dismiss, sizeof(dismiss))) return false;
                 companion_panel_published_ = false;
@@ -823,8 +864,8 @@ bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
                     std::copy_n(companion_panel_.begin() + part * chunk, chunk, packet.begin() + 2);
                     if (!link_.send_accessory(0, 1, packet.data(), packet.size())) return false;
                 }
-                const std::uint8_t publish[] = {5};
-                if (!link_.send_accessory(0, 1, publish, sizeof(publish))) return false;
+                const size_t publish_size = companion_sprite_protocol_ ? companion_panel_publish_.size() : 1;
+                if (!link_.send_accessory(0, 1, companion_panel_publish_.data(), publish_size)) return false;
                 companion_panel_published_ = true;
                 companion_panel_.clear();
             } else {
@@ -834,6 +875,9 @@ bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
                 pads[0] = {};
                 pads[0].struct_size = sizeof(rcore_pad);
                 pads[0].connected = 1;
+            } else if (companion_resume_pending_ && companion_main_paused_) {
+                // Keep Start down until a native pause update observes it.
+                pads[0].buttons |= RCORE_PAD_START;
             }
         }
     }
@@ -849,7 +893,7 @@ bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
             << requested.axes[RCORE_AXIS_RX] << '\t' << requested.axes[RCORE_AXIS_RY] << '\t'
             << presentation_width_ << '\t' << presentation_height_ << '\t'
             << (companion_visible_ && !companion_sync_pending_ ? "mm" : "oot") << '\t'
-            << SDL_GetTicksNS() - companion_input_start_ns_ << '\n';
+            << SDL_GetTicksNS() - companion_input_start_ns_ << '\t' << companion_pause_state_ << '\n';
         if (field == 1 || field % 120 == 0) companion_inputs_.flush();
     }
     return granted;
@@ -1853,13 +1897,18 @@ void PlaySession::shutdown() {
     if (pause_companion_.state() != corelink::LinkState::Idle) pause_companion_.stop();
     if (companion_inputs_.is_open()) companion_inputs_.close();
     companion_input_field_ = 0;
+    companion_pause_state_ = 0;
     companion_only_fields_ = companion_only_target_ = 0;
     companion_equips_.clear();
     companion_equip_in_flight_.reset();
     companion_world_.clear();
     companion_world_requested_ = false;
     companion_panel_.clear();
+    companion_panel_publish_ = {5};
+    companion_flight_item_ = 0xff;
+    companion_sprite_protocol_ = false;
     companion_panel_published_ = false;
+    companion_resume_pending_ = false;
     finish_replay_preview();
     if (!base_workspace_.empty()) {
         std::error_code ec;

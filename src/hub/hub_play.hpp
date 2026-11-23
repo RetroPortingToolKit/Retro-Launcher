@@ -207,6 +207,7 @@ private:
     bool companion_ready_ = false;
     bool companion_visible_ = false;
     bool companion_main_paused_ = false;
+    bool companion_resume_pending_ = false;
     bool companion_toggle_held_ = false;
     bool companion_can_open_ = false;
     bool companion_sync_pending_ = false;
@@ -214,12 +215,17 @@ private:
     bool companion_world_requested_ = false;
     std::vector<std::uint8_t> companion_world_;
     std::vector<std::uint8_t> companion_panel_;
+    std::array<std::uint8_t, 9> companion_panel_publish_{5};
+    std::array<int, 2> companion_flight_origin_{};
+    std::uint8_t companion_flight_item_ = 0xff;
+    bool companion_sprite_protocol_ = false;
     bool companion_panel_published_ = false;
     std::uint64_t companion_only_fields_ = 0;
     std::uint64_t companion_only_target_ = 0;
     std::ofstream companion_inputs_;
     std::uint64_t companion_input_field_ = 0;
     std::uint64_t companion_input_start_ns_ = 0;
+    std::uint16_t companion_pause_state_ = 0;
     std::array<std::uint8_t, 85> companion_inventory_map_{};
     std::array<std::uint8_t, 40> main_inventory_{};
     std::array<std::uint8_t, 3> main_special_{}, main_items_{}, main_slots_{};
