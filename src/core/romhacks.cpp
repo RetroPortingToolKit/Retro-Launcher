@@ -63,6 +63,8 @@ InstalledRomhack read_base(const fs::path& dir) {
                 r.campaign = val == "campaign";
             }
             else if (key == "prepare") r.prepare_locally = val == "local";
+            else if (key == "hidden") r.hidden = val == "true";
+            else if (key == "default") r.default_campaign = val == "true";
             else if (key == "source" && val.rfind("https://github.com/", 0) == 0) r.source = val;
         } else if (section == "delta" && key == "file") {
             delta = val;
@@ -92,7 +94,9 @@ InstalledRomhack read_base(const fs::path& dir) {
         r.error = "'" + r.id + "' is not a package id";
     } else if (r.tour && r.saves_shared) {
         r.error = "A tour cannot share campaign saves.";
-    } else if (r.campaign && (!r.saves_shared || !r.source_rom)) {
+    } else if (r.default_campaign && (!r.campaign || !r.hidden || !r.saves_shared || r.source_rom)) {
+        r.error = "A default campaign mod must be hidden, share campaign saves and use the title ROM.";
+    } else if (r.campaign && (!r.saves_shared || (!r.source_rom && !r.default_campaign))) {
         r.error = "A source-backed campaign mod requires a source ROM and compatible campaign saves.";
     } else if (r.prepare_locally) {
         std::error_code ec;
@@ -145,6 +149,16 @@ const InstalledRomhack* find_romhack(const std::vector<InstalledRomhack>& list,
     for (const InstalledRomhack& r : list)
         if (r.id == id) return &r;
     return nullptr;
+}
+
+const InstalledRomhack* default_campaign_mod(const std::vector<InstalledRomhack>& list) {
+    const InstalledRomhack* result = nullptr;
+    for (const auto& base : list) {
+        if (!base.default_campaign || !base.error.empty()) continue;
+        if (result) return nullptr;
+        result = &base;
+    }
+    return result;
 }
 
 fs::path base_save_dir(const fs::path& data_dir, const std::string& title_key,

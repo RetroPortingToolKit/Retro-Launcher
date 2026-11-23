@@ -1,5 +1,7 @@
 #pragma once
 
+#include "retcomm/romhacks.hpp"
+
 // A core running inside the hub's window (Retro-Runtime docs/HOST_LIFECYCLE.md, "Running"):
 // the picture drawn behind everything, the quick menu as an overlay, input
 // from the hub's own gamepads, audio through SDL. The core itself runs in
@@ -90,6 +92,8 @@ struct PlayArgs {
     std::optional<fs::path> review_entry_state;
     fs::path tour_source_rom;
     std::string tour_source_name;
+    fs::path shop_companion_rom;
+    std::optional<unsigned> shop_mask_slot;
     // How the frame is scaled to the window (hub_core_settings.hpp,
     // "display"): the title's, over its platform's. Presentation only.
     PictureStyle picture;
@@ -127,12 +131,19 @@ public:
 
     std::uint64_t review_field() const {
         const bool pending = companion_only_target_ && pause_companion_.frames_done() < companion_only_target_;
-        return link_.frames_done() + companion_only_fields_ - std::uint64_t(pending);
+        return link_.frames_done() + companion_only_fields_ - std::uint64_t(pending)
+            + completed_visit_fields_ + (shop_visit_ ? shop_visit_->review_field() : 0);
     }
-    std::uint64_t review_granted() const { return link_.frames_granted() + companion_only_fields_; }
-    bool review_ready() const { return link_.state() == corelink::LinkState::Ready && !picture_.empty(); }
-    void review_pause(bool pause) { set_paused(pause); }
-    bool review_paused() const { return paused(); }
+    std::uint64_t review_granted() const {
+        return link_.frames_granted() + companion_only_fields_ + completed_visit_fields_
+            + (shop_visit_ ? shop_visit_->review_granted() : 0);
+    }
+    bool review_ready() const {
+        return shop_visit_ ? !shop_pause_on_arrival_ && shop_visit_->review_ready() :
+            link_.state() == corelink::LinkState::Ready && !picture_.empty();
+    }
+    void review_pause(bool pause) { if (shop_visit_) shop_visit_->review_pause(pause); else set_paused(pause); }
+    bool review_paused() const { return shop_visit_ ? shop_visit_->review_paused() : paused(); }
     bool review_grant(const rcore_pad& pad);
     std::string review_picture();
     bool review_capture(const fs::path& path);
@@ -153,10 +164,14 @@ private:
     void upload_frame();
     bool start_pause_companion(corelink::LaunchSpec& main_spec, std::string* error);
     void service_pause_companion();
+    void service_shop_portal(SDL_Window* window);
+    void start_shop_visit(const retcomm::InstalledRomhack& destination, const fs::path& source);
+    void finish_shop_visit(std::string problem = {});
+    void request_companion_snapshot();
     bool grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]);
     void set_paused(bool paused);
     // A match never pauses: every peer runs on (recomp-ai-rules NETPLAY.md §6).
-    bool paused() const { return !netplay_ && menu_open_; }
+    bool paused() const { return !netplay_ && (menu_open_ || shop_hold_); }
     void sync_pause();
     void set_volume(int percent);
     void set_show_fps(bool on);
@@ -203,6 +218,21 @@ private:
 
     corelink::CoreLink link_;
     corelink::CoreLink pause_companion_;
+    struct ShopRomChoice;
+    std::shared_ptr<ShopRomChoice> shop_picker_;
+    std::unique_ptr<PlaySession> shop_visit_;
+    std::vector<std::string> shop_destinations_;
+    std::vector<retcomm::InstalledRomhack> shop_bases_;
+    bool shop_acknowledge_ = false;
+    bool shop_hold_ = false;
+    bool shop_pause_on_arrival_ = false;
+    bool shop_has_mailbox_ = false;
+    bool shop_host_ready_ = false;
+    std::uint32_t shop_request_ = 0;
+    std::uint32_t shop_mode_ = 0;
+    std::uint64_t completed_visit_fields_ = 0;
+    std::string shop_message_;
+    std::uint64_t shop_message_until_ = 0;
     bool companion_enabled_ = false;
     bool companion_ready_ = false;
     bool companion_visible_ = false;

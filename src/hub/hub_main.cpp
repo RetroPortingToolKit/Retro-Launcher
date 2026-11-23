@@ -16997,15 +16997,22 @@ std::string direct_base_id(const DirectHome& h, const HubModel& hub) {
         retcomm::hub::load_core_options(hub.paths.data_dir, h.platform, h.title_key), {},
         h.d.args.default_options);
     const auto it = opts.find(retcomm::kRomhackOption);
-    return it == opts.end() ? std::string() : it->second;
+    if (it != opts.end() && !it->second.empty()) return it->second;
+    const auto* base = retcomm::default_campaign_mod(h.romhacks);
+    return base ? base->id : std::string();
 }
 
 fs::path session_save_dir(const fs::path& data_dir, const std::string& title_key,
                           const fs::path& title_dir, retcomm::hub::PlayArgs& args) {
     const auto it = args.options.find(retcomm::kRomhackOption);
-    const std::string base = it == args.options.end() ? std::string() : it->second;
-    if (base.empty()) return data_dir / "saves" / title_key;
     const auto list = retcomm::scan_romhacks(title_dir);
+    std::string base = it == args.options.end() ? std::string() : it->second;
+    if (base.empty()) {
+        const auto* default_base = retcomm::default_campaign_mod(list);
+        if (!default_base) return data_dir / "saves" / title_key;
+        base = default_base->id;
+        args.options[retcomm::kRomhackOption] = base;
+    }
     const retcomm::InstalledRomhack* r = retcomm::find_romhack(list, base);
     if (r && (r->tour || r->campaign)) {
         args.exploration_tour = r->tour;
@@ -18349,10 +18356,10 @@ DirectAction draw_direct_overlay(DirectHome& h, HubModel& hub, const Theme& th, 
             }
             std::string campaign_base = direct_base_id(h, hub);
             if (std::any_of(h.romhacks.begin(), h.romhacks.end(),
-                            [](const auto& base) { return base.campaign; })) {
+                            [](const auto& base) { return base.campaign && !base.hidden; })) {
                 overlay_group_label("Campaign mods");
                 for (const auto& base : h.romhacks) {
-                    if (!base.campaign) continue;
+                    if (!base.campaign || base.hidden) continue;
                     ImGui::PushID(base.id.c_str());
                     bool selected = campaign_base == base.id;
                     ImGui::BeginDisabled(!base.error.empty() && !selected);

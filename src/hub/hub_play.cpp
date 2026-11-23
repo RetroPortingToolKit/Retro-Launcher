@@ -4,6 +4,7 @@
 #include "imgui.h"
 
 #include "hub/hub_gl.hpp"
+#include "hub/hub_title.hpp"
 #include "retcomm/romhacks.hpp"
 #include "runner_probe.hpp" // Retro-Runtime: probe_runner
 #include "state_envelope.hpp"
@@ -14,6 +15,8 @@
 #include <deque>
 #include <fstream>
 #include <map>
+#include <mutex>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
 
@@ -35,6 +38,31 @@ constexpr std::uint64_t kTurboBudgetNs = 10 * 1000000ull;
 // out over kTurboFadeMs so the splices do not click.
 constexpr double kTurboSoundLowMs = 40.0;
 constexpr double kTurboSoundHighMs = 100.0;
+constexpr std::uint32_t kShopBridgeVersion = 0x4d534b01u;
+constexpr std::uint32_t kShopReturn = 0x80000000u;
+constexpr std::uint32_t kShopVisitActive = 4;
+
+std::uint32_t guest_word(const std::vector<std::uint8_t>& bytes, std::size_t offset) {
+    std::uint32_t result = 0;
+    for (unsigned index = 0; index < 4; ++index) result = (result << 8) | bytes[offset + index];
+    return result;
+}
+
+std::vector<std::string> read_shop_destinations(const fs::path& path) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) return {};
+    try {
+        const auto catalog = nlohmann::json::parse(stream);
+        std::vector<std::string> ids;
+        if (catalog.at("version") != 1) return {};
+        for (const auto& region : catalog.at("regions")) {
+            for (const auto& place : region.at("places")) ids.push_back(place.at("id").get<std::string>());
+        }
+        return ids;
+    } catch (const nlohmann::json::exception&) {
+        return {};
+    }
+}
 
 struct RunnerFeatures {
     bool gl = true;
@@ -119,6 +147,21 @@ std::vector<std::string> tail_lines(const fs::path& p, std::size_t n) {
 
 PlaySession::~PlaySession() { shutdown(); }
 
+struct PlaySession::ShopRomChoice {
+    static void SDLCALL complete(void* context, const char* const* paths, int) {
+        std::unique_ptr<std::shared_ptr<ShopRomChoice>> owner(
+            static_cast<std::shared_ptr<ShopRomChoice>*>(context));
+        auto& choice = **owner;
+        std::lock_guard lock(choice.mutex);
+        if (paths && paths[0]) choice.path = corelink::utf8_path(paths[0]);
+        choice.done = true;
+    }
+
+    std::mutex mutex;
+    fs::path path;
+    bool done = false;
+};
+
 bool PlaySession::start(const PlayArgs& args, const fs::path& runner, const fs::path& session_dir,
                         const fs::path& save_dir, std::string* error) {
     args_ = args;
@@ -171,6 +214,9 @@ bool PlaySession::start(const PlayArgs& args, const fs::path& runner, const fs::
                      args.exploration_tour ? "--tour" : "--campaign", args.options.at(retcomm::kRomhackOption)};
         if (!args.tour_source_name.empty()) {
             prep.args.insert(prep.args.end(), {"--source-rom", corelink::path_utf8(args.tour_source_rom)});
+        }
+        if (args.shop_mask_slot) {
+            prep.args.insert(prep.args.end(), {"--companion-rom", corelink::path_utf8(args.shop_companion_rom)});
         }
         std::string problem;
         const auto code = corelink::run_to_completion(prep, -1, &problem);
@@ -234,6 +280,11 @@ bool PlaySession::start(const PlayArgs& args, const fs::path& runner, const fs::
     if (!start_pause_companion(spec, error)) {
         shutdown();
         return false;
+    }
+    if (companion_enabled_ && !netplay_ && !args.exploration_tour && !args.tour_source_rom.empty()) {
+        const fs::path package = args.title_dir.empty() ? owner.parent_path() : args.title_dir;
+        shop_destinations_ = read_shop_destinations(package / "tour-prep/happy-mask-shop.json");
+        if (!shop_destinations_.empty()) shop_bases_ = retcomm::scan_romhacks(package);
     }
 
     if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO)) {
@@ -311,7 +362,7 @@ bool PlaySession::start_pause_companion(corelink::LaunchSpec& main_spec, std::st
 }
 
 void PlaySession::service_pause_companion() {
-    if (!companion_enabled_) return;
+    if (!companion_enabled_ && !args_.shop_mask_slot) return;
 
     while (auto note = link_.poll_accessory_notify()) {
         const auto& bytes = note->bytes;
@@ -338,7 +389,14 @@ void PlaySession::service_pause_companion() {
             }
             continue;
         }
-        if (bytes.size() != 79 || bytes[1] != 0) continue;
+        if ((bytes.size() != 79 && bytes.size() != 91) || bytes[1] != 0) continue;
+        if (bytes.size() == 91) {
+            shop_has_mailbox_ = true;
+            shop_host_ready_ = guest_word(bytes, 79) == kShopBridgeVersion;
+            shop_request_ = guest_word(bytes, 83);
+            shop_mode_ = guest_word(bytes, 87);
+            if (!shop_request_) shop_acknowledge_ = false;
+        }
         if (companion_equip_in_flight_ && bytes[4] == 0 &&
             bytes[10] == (*companion_equip_in_flight_)[1]) {
             const auto& equipment = *companion_equip_in_flight_;
@@ -363,6 +421,7 @@ void PlaySession::service_pause_companion() {
         }
     }
 
+    if (!companion_enabled_) return;
     pause_companion_.pump(0);
     if (pause_companion_.state() == corelink::LinkState::Ended) {
         SDL_Log("retro-hub: Majora's Mask companion stopped: %s", pause_companion_.exit_reason().c_str());
@@ -477,7 +536,132 @@ void PlaySession::service_pause_companion() {
     }
 }
 
+void PlaySession::service_shop_portal(SDL_Window* window) {
+    if (shop_destinations_.empty() || shop_acknowledge_ || !shop_request_) return;
+    const std::uint32_t ordinal = shop_request_ >> 8;
+    if (!ordinal || ordinal > shop_destinations_.size() || (shop_request_ & 0xff) >= 3) {
+        finish_shop_visit("The selected memory is unavailable.");
+        return;
+    }
+    const auto* destination = retcomm::find_romhack(shop_bases_, shop_destinations_[ordinal - 1]);
+    if (!destination || !destination->tour || !destination->prepare_locally || !destination->error.empty()) {
+        finish_shop_visit("The selected memory is unavailable.");
+        return;
+    }
+    if (!shop_hold_) {
+        shop_hold_ = true;
+        sync_pause();
+    }
+    if (!destination->source_rom) {
+        start_shop_visit(*destination, {});
+        return;
+    }
+    const auto& source = *destination->source_rom;
+    const fs::path source_dir = args_.data_dir / "tour-sources" / source.sha256;
+    const TitleRom requirement{{}, true, source.bytes, source.sha256, source.name};
+    if (shop_picker_) {
+        fs::path chosen;
+        {
+            std::lock_guard lock(shop_picker_->mutex);
+            if (!shop_picker_->done) return;
+            chosen = std::move(shop_picker_->path);
+        }
+        shop_picker_.reset();
+        if (chosen.empty()) {
+            finish_shop_visit();
+            return;
+        }
+        const auto check = check_rom(chosen, requirement);
+        if (!check.ok) {
+            finish_shop_visit("Choose the original " + source.name + ". " + check.error);
+            return;
+        }
+        std::string error;
+        if (!remember_rom(source_dir, chosen, &error))
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "retro-hub: could not remember tour source: %s", error.c_str());
+        start_shop_visit(*destination, chosen);
+    } else {
+        const auto saved = remembered_rom(source_dir);
+        if (!saved.empty() && check_rom(saved, requirement).ok) {
+            start_shop_visit(*destination, saved);
+            return;
+        }
+        static const SDL_DialogFileFilter filters[] = {{"Nintendo 64 ROM images", "z64"}};
+        const auto props = SDL_CreateProperties();
+        const std::string title = "Choose the original " + source.name + " ROM";
+        SDL_SetStringProperty(props, SDL_PROP_FILE_DIALOG_TITLE_STRING, title.c_str());
+        SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_WINDOW_POINTER, window);
+        SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_FILTERS_POINTER,
+                               const_cast<SDL_DialogFileFilter*>(filters));
+        SDL_SetNumberProperty(props, SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER, 1);
+        shop_picker_ = std::make_shared<ShopRomChoice>();
+        SDL_ShowFileDialogWithProperties(SDL_FILEDIALOG_OPENFILE, ShopRomChoice::complete,
+                                         new std::shared_ptr<ShopRomChoice>(shop_picker_), props);
+        SDL_DestroyProperties(props);
+    }
+}
+
+void PlaySession::start_shop_visit(const retcomm::InstalledRomhack& destination, const fs::path& source) {
+    auto args = args_;
+    args.exploration_tour = args.prepare_base = true;
+    args.options[retcomm::kRomhackOption] = destination.id;
+    args.shop_companion_rom = args_.tour_source_rom;
+    args.shop_mask_slot = (shop_request_ & 0xff) + 1;
+    args.tour_source_rom = source;
+    args.tour_source_name = destination.source_rom ? destination.source_rom->name : std::string{};
+    args.review_entry_state.reset();
+    args.tpak_rom = {};
+    args.tpak_save = {};
+    auto visit = std::make_unique<PlaySession>();
+    const auto session_dir = launch_spec_.session_dir / ("shop-tour-" + std::to_string(SDL_GetPerformanceCounter()));
+    std::error_code ec;
+    fs::create_directories(session_dir, ec);
+    std::string error;
+    if (ec || !visit->start(args, launch_spec_.runner, session_dir, {}, &error)) {
+        finish_shop_visit(ec ? ec.message() : error);
+        return;
+    }
+    shop_pause_on_arrival_ = menu_open_;
+    shop_visit_ = std::move(visit);
+    SDL_Log("retro-hub: entered shop tour %s", destination.id.c_str());
+}
+
+void PlaySession::finish_shop_visit(std::string problem) {
+    if (shop_visit_) {
+        completed_visit_fields_ += shop_visit_->review_field();
+        if (shop_visit_->menu_open_ != menu_open_) set_paused(shop_visit_->menu_open_);
+        shop_visit_.reset();
+        rcore_pad pads[RCORE_MAX_SEATS];
+        fill_pads(pads);
+        guard_.arm(pads, kSeats);
+    }
+    shop_hold_ = false;
+    shop_pause_on_arrival_ = false;
+    shop_acknowledge_ = true;
+    if (!problem.empty()) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "retro-hub: shop tour: %s", problem.c_str());
+        shop_message_ = "Could not enter the memory. " + problem;
+        shop_message_until_ = SDL_GetTicksNS() + 6 * kNsPerSec;
+    }
+    sync_pause();
+}
+
+void PlaySession::request_companion_snapshot() {
+    if (shop_acknowledge_) {
+        const std::uint8_t request[] = {8};
+        link_.send_accessory(0, 1, request, sizeof(request));
+    } else if (shop_has_mailbox_ && !shop_host_ready_ && (args_.shop_mask_slot || !shop_destinations_.empty())) {
+        const std::uint8_t request[] = {7, static_cast<std::uint8_t>(args_.shop_mask_slot.value_or(0))};
+        link_.send_accessory(0, 1, request, sizeof(request));
+    } else {
+        const std::uint8_t request[] = {0};
+        link_.send_accessory(0, 1, request, sizeof(request));
+    }
+}
+
 bool PlaySession::handle_event(const SDL_Event& e) {
+    if (shop_visit_) return shop_visit_->handle_event(e);
+    if (shop_hold_) return false;
     // A KEY_UP lost to a focus change must not leave turbo stuck on.
     if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) turbo_key_ = turbo_ = false;
     if (link_.state() != corelink::LinkState::Ready) return false;
@@ -869,7 +1053,7 @@ bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
                 companion_panel_published_ = true;
                 companion_panel_.clear();
             } else {
-                link_.send_accessory(0, 1, snapshot, sizeof(snapshot));
+                request_companion_snapshot();
             }
             if (companion_equip_in_flight_ || !companion_equips_.empty()) {
                 pads[0] = {};
@@ -880,6 +1064,8 @@ bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
                 pads[0].buttons |= RCORE_PAD_START;
             }
         }
+    } else if (args_.shop_mask_slot) {
+        request_companion_snapshot();
     }
 #if defined(RETCOMM_LINK_PRESENTATION_SIZE)
     const bool granted = companion_only || link_.grant(pads, presentation_width_, presentation_height_);
@@ -1089,6 +1275,23 @@ void PlaySession::upload_frame() {
 }
 
 void PlaySession::tick(SDL_Window* window) {
+    if (shop_visit_) {
+        shop_visit_->tick(window);
+        if (shop_pause_on_arrival_ && shop_visit_->shop_mode_ == kShopVisitActive && !shop_visit_->picture_.empty()) {
+            shop_visit_->set_paused(true);
+            shop_pause_on_arrival_ = false;
+        }
+        if (shop_visit_->user_quit_) {
+            finished_ = true;
+        } else if (shop_visit_->shop_request_ == kShopReturn) {
+            SDL_Log("retro-hub: returned to Happy Mask Shop from %s",
+                    shop_visit_->args_.options.at(retcomm::kRomhackOption).c_str());
+            finish_shop_visit();
+        } else if (shop_visit_->link_.state() == corelink::LinkState::Ended) {
+            finish_shop_visit(shop_visit_->link_.exit_reason());
+        }
+        return;
+    }
     // Physical drawable pixels before Picture's aspect letterbox. Sample after
     // events, before any grant (including turbo), rather than last frame's UI.
     int width = 0, height = 0;
@@ -1098,6 +1301,12 @@ void PlaySession::tick(SDL_Window* window) {
     presentation_height_ = width > 0 && height > 0 ? static_cast<std::uint32_t>(height) : 0;
     link_.pump(0);
     service_pause_companion();
+    service_shop_portal(window);
+    if (shop_hold_) {
+        upload_frame();
+        if (turbo_running_) set_turbo_running(false);
+        return;
+    }
     const bool ready = link_.state() == corelink::LinkState::Ready;
     if (ready) poll_host_combos();
     if (ready && vru_.seat >= 0) service_vru();
@@ -1134,6 +1343,14 @@ void PlaySession::tick(SDL_Window* window) {
 void PlaySession::draw() {
     const ImVec2 disp = ImGui::GetIO().DisplaySize;
     ImDrawList* bg = ImGui::GetBackgroundDrawList();
+    if (shop_visit_) {
+        if (shop_visit_->shop_mode_ >= kShopVisitActive && !shop_visit_->picture_.empty()) {
+            shop_visit_->draw();
+        } else {
+            bg->AddRectFilled(ImVec2(0, 0), disp, IM_COL32_WHITE);
+        }
+        return;
+    }
     bg->AddRectFilled(ImVec2(0, 0), disp, IM_COL32(0, 0, 0, 255));
     // Letterboxed to the core's stated aspect, scaled as the player chose
     // (hub_picture.hpp).
@@ -1154,10 +1371,17 @@ void PlaySession::draw() {
             break;
         case corelink::LinkState::Ready:
             draw_overlay();
-            if (menu_open_) draw_menu();
+            if (menu_open_ && !shop_hold_) draw_menu();
 #if defined(__ANDROID__)
-            else draw_menu_handle();
+            else if (!shop_hold_) draw_menu_handle();
 #endif
+            if (SDL_GetTicksNS() < shop_message_until_) {
+                const auto size = ImGui::CalcTextSize(shop_message_.c_str());
+                const ImVec2 pos((disp.x - size.x) * 0.5f, disp.y - size.y - 24.f);
+                bg->AddRectFilled(ImVec2(pos.x - 8.f, pos.y - 5.f),
+                                  ImVec2(pos.x + size.x + 8.f, pos.y + size.y + 5.f), IM_COL32(0, 0, 0, 220), 4.f);
+                bg->AddText(pos, IM_COL32_WHITE, shop_message_.c_str());
+            }
             break;
     }
 }
@@ -1851,6 +2075,8 @@ void PlaySession::draw_match_ended() {
 }
 
 bool PlaySession::review_grant(const rcore_pad& pad) {
+    if (shop_visit_) return shop_visit_->review_grant(pad);
+    if (shop_hold_) return false;
     if (!paused() || !link_.can_grant()) return false;
     rcore_pad pads[RCORE_MAX_SEATS]{};
     for (auto& seat : pads) seat.struct_size = sizeof(rcore_pad);
@@ -1859,6 +2085,7 @@ bool PlaySession::review_grant(const rcore_pad& pad) {
 }
 
 std::string PlaySession::review_picture() {
+    if (shop_visit_) return shop_visit_->review_picture();
     std::uint32_t width = 0, height = 0;
     auto pixels = picture_.snapshot(width, height);
     if (pixels.empty()) return {};
@@ -1879,6 +2106,14 @@ bool PlaySession::review_capture(const fs::path& path) {
 }
 
 void PlaySession::shutdown() {
+    shop_picker_.reset();
+    shop_visit_.reset();
+    shop_destinations_.clear();
+    shop_bases_.clear();
+    shop_hold_ = shop_pause_on_arrival_ = shop_acknowledge_ = shop_has_mailbox_ = shop_host_ready_ = false;
+    shop_request_ = shop_mode_ = 0;
+    completed_visit_fields_ = 0;
+    shop_message_until_ = 0;
     turbo_ = turbo_key_ = turbo_pad_ = false;
     if (turbo_running_) set_turbo_running(false);
     stop_vru();

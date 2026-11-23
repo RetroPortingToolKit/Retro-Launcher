@@ -73,6 +73,13 @@ void test_tours(const fs::path& dir) {
     install(title, "campaign.source", campaign, false);
     install(title, "campaign.no-source", "[base]\nid = \"campaign.no-source\"\nkind = \"campaign\"\n"
                                          "saves = \"shared-with-stock\"\n", false);
+    const auto default_campaign = [](const std::string& id, bool hidden) {
+        return "[base]\nid = \"" + id + "\"\nkind = \"campaign\"\n"
+               "prepare = \"local\"\nsaves = \"shared-with-stock\"\ndefault = true\nhidden = " +
+               (hidden ? "true\n" : "false\n");
+    };
+    install(title, "campaign.default", default_campaign("campaign.default", true), false);
+    install(title, "campaign.public-default", default_campaign("campaign.public-default", false), false);
     const auto without_tool = scan_romhacks(title);
     const auto* missing_tool = find_romhack(without_tool, "tour.recovered");
     check(missing_tool && !missing_tool->error.empty(), "a source tour needs its preparation tool");
@@ -99,6 +106,14 @@ void test_tours(const fs::path& dir) {
           addon->source_rom && addon->error.empty(), "a local campaign mod shares the native save directory");
     const auto* no_source = find_romhack(entries, "campaign.no-source");
     check(no_source && !no_source->error.empty(), "the campaign mod declares a source ROM");
+    const auto* active_default = default_campaign_mod(entries);
+    check(active_default && active_default->id == "campaign.default" && active_default->campaign &&
+          active_default->hidden && active_default->prepare_locally && active_default->saves_shared &&
+          !active_default->source_rom, "the hidden default campaign uses the title ROM and native saves");
+    const auto* public_default = find_romhack(entries, "campaign.public-default");
+    check(public_default && !public_default->error.empty(), "a visible campaign cannot become the default");
+    install(title, "campaign.conflict", default_campaign("campaign.conflict", true), false);
+    check(!default_campaign_mod(scan_romhacks(title)), "two default campaign manifests conflict");
 }
 
 void test_scan(const fs::path& dir) {

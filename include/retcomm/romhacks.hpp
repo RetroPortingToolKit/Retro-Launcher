@@ -41,9 +41,11 @@ struct InstalledRomhack {
     bool saves_shared = false;
     // A tour is exposed through Mods and gets a fresh save directory per play.
     bool tour = false;
-    // A source-backed campaign mod uses the ordinary campaign save directory.
+    // A campaign mod uses the ordinary campaign save directory.
     bool campaign = false;
     bool prepare_locally = false;
+    bool hidden = false;
+    bool default_campaign = false;
     std::string source;
     std::optional<TourSourceRom> source_rom;
     fs::path dir;
@@ -62,6 +64,9 @@ fs::path tour_preparation_tool(const fs::path& title_dir);
 // The installed romhack with this id, or null.
 const InstalledRomhack* find_romhack(const std::vector<InstalledRomhack>& list,
                                      const std::string& id);
+
+// A unique packaged default for titles that start on a hidden campaign mod.
+const InstalledRomhack* default_campaign_mod(const std::vector<InstalledRomhack>& list);
 
 // Where a title's save files live on a base: <data_dir>/saves/<title_key> for
 // the stock game (and for a hack whose saves are shared with it), else
