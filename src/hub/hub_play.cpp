@@ -215,8 +215,8 @@ bool PlaySession::start(const PlayArgs& args, const fs::path& runner, const fs::
         if (!args.tour_source_name.empty()) {
             prep.args.insert(prep.args.end(), {"--source-rom", corelink::path_utf8(args.tour_source_rom)});
         }
-        if (args.shop_mask_slot) {
-            prep.args.insert(prep.args.end(), {"--companion-rom", corelink::path_utf8(args.shop_companion_rom)});
+        if (!args.shop_companion_title.empty()) {
+            prep.args.insert(prep.args.end(), {"--prepared-companion", corelink::path_utf8(args.shop_companion_title)});
         }
         std::string problem;
         const auto code = corelink::run_to_completion(prep, -1, &problem);
@@ -298,7 +298,8 @@ bool PlaySession::start(const PlayArgs& args, const fs::path& runner, const fs::
 }
 
 bool PlaySession::start_pause_companion(corelink::LaunchSpec& main_spec, std::string* error) {
-    const fs::path title_dir = main_spec.title_dir / "pause-companion";
+    const auto& companion_title = args_.shop_companion_title.empty() ? main_spec.title_dir : args_.shop_companion_title;
+    const fs::path title_dir = companion_title / "pause-companion";
     const fs::path rom = title_dir / "rom.z64";
     std::error_code ec;
     if (!fs::is_regular_file(rom, ec)) return true;
@@ -605,13 +606,15 @@ void PlaySession::start_shop_visit(const retcomm::InstalledRomhack& destination,
     auto args = args_;
     args.exploration_tour = args.prepare_base = true;
     args.options[retcomm::kRomhackOption] = destination.id;
-    args.shop_companion_rom = args_.tour_source_rom;
+    args.shop_companion_title = launch_spec_.title_dir;
     args.shop_mask_slot = (shop_request_ & 0xff) + 1;
     args.tour_source_rom = source;
     args.tour_source_name = destination.source_rom ? destination.source_rom->name : std::string{};
     args.review_entry_state.reset();
     args.tpak_rom = {};
     args.tpak_save = {};
+    const auto pipeline_cache = launch_spec_.session_dir / "rdp_vk_pipeline_cache.bin";
+    args.env.push_back("N64LLR_RDP_PIPELINE_CACHE_SEED=" + corelink::path_utf8(pipeline_cache));
     auto visit = std::make_unique<PlaySession>();
     const auto session_dir = launch_spec_.session_dir / ("shop-tour-" + std::to_string(SDL_GetPerformanceCounter()));
     std::error_code ec;

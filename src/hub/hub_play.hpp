@@ -92,7 +92,7 @@ struct PlayArgs {
     std::optional<fs::path> review_entry_state;
     fs::path tour_source_rom;
     std::string tour_source_name;
-    fs::path shop_companion_rom;
+    fs::path shop_companion_title;
     std::optional<unsigned> shop_mask_slot;
     // How the frame is scaled to the window (hub_core_settings.hpp,
     // "display"): the title's, over its platform's. Presentation only.
