@@ -213,16 +213,18 @@ private:
     bool companion_sync_sent_ = false;
     bool companion_world_requested_ = false;
     std::vector<std::uint8_t> companion_world_;
+    std::vector<std::uint8_t> companion_panel_;
+    bool companion_panel_published_ = false;
     std::uint64_t companion_only_fields_ = 0;
     std::uint64_t companion_only_target_ = 0;
     std::ofstream companion_inputs_;
     std::uint64_t companion_input_field_ = 0;
     std::uint64_t companion_input_start_ns_ = 0;
-    std::array<std::uint8_t, 61> companion_inventory_map_{};
+    std::array<std::uint8_t, 85> companion_inventory_map_{};
     std::array<std::uint8_t, 40> main_inventory_{};
+    std::array<std::uint8_t, 3> main_special_{}, main_items_{}, main_slots_{};
     std::array<std::uint8_t, 48> companion_inventory_{};
-    std::array<std::uint8_t, 3> companion_items_{};
-    std::array<std::uint8_t, 3> companion_slots_{};
+    bool companion_equipping_ = false;
     std::uint8_t companion_ticket_ = 0;
     std::deque<std::array<std::uint8_t, 5>> companion_equips_;
     std::optional<std::array<std::uint8_t, 5>> companion_equip_in_flight_;
@@ -237,7 +239,6 @@ private:
 
     // The core's frame, scaled as args_.picture says.
     Picture picture_;
-    Picture companion_picture_;
     GpuFrames gpu_frames_;
     std::uint64_t picture_frame_ = 0;
 

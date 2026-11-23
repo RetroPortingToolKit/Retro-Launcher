@@ -276,8 +276,8 @@ bool PlaySession::start_pause_companion(corelink::LaunchSpec& main_spec, std::st
     worker.session_dir = main_spec.session_dir / "pause-companion";
     worker.options = main_spec.options;
     worker.options["system.romhack"] = "";
-    worker.options["video.aspect"] = "original";
     worker.options["video.present_pipeline"] = "off";
+    worker.options["video.aspect"] = "original";
     worker.extra_args = {"--companion-menu"};
     worker.initial_pads[0].struct_size = sizeof(rcore_pad);
     worker.initial_pads[0].connected = 1;
@@ -286,7 +286,6 @@ bool PlaySession::start_pause_companion(corelink::LaunchSpec& main_spec, std::st
         if (ec && error) *error = ec.message();
         return false;
     }
-    companion_picture_.set_style(args_.picture);
     main_spec.extra_args.push_back("--companion-menu");
     companion_enabled_ = true;
     // This session routes the owner's controls through two runners. The
@@ -346,8 +345,12 @@ void PlaySession::service_pause_companion() {
                     bytes[11] == 1 ? "equipped" : "declined",
                     unsigned(equipment[4]), unsigned(equipment[2]));
             companion_equip_in_flight_.reset();
+            companion_sync_pending_ = companion_visible_;
         }
         companion_main_paused_ = bytes[2] == 0 && bytes[3] == 6;
+        std::copy_n(bytes.begin() + 12, main_special_.size(), main_special_.begin());
+        std::copy_n(bytes.begin() + 21, main_items_.size(), main_items_.begin());
+        std::copy_n(bytes.begin() + 24, main_slots_.size(), main_slots_.begin());
         std::copy_n(bytes.begin() + 27, main_inventory_.size(), main_inventory_.begin());
         if (!companion_main_paused_) {
             companion_world_.clear();
@@ -360,7 +363,6 @@ void PlaySession::service_pause_companion() {
     pause_companion_.pump(0);
     if (pause_companion_.state() == corelink::LinkState::Ended) {
         SDL_Log("retro-hub: Majora's Mask companion stopped: %s", pause_companion_.exit_reason().c_str());
-        if (companion_ready_ || companion_visible_) companion_picture_.release();
         companion_visible_ = companion_ready_ = false;
         companion_equips_.clear();
         companion_equip_in_flight_.reset();
@@ -376,36 +378,49 @@ void PlaySession::service_pause_companion() {
             continue;
         if (companion_sync_sent_) {
             companion_sync_pending_ = companion_sync_sent_ = false;
-            if (bytes.size() != 64 || bytes[1] != 0) {
+            if (bytes.size() != 72 || bytes[1] != 0) {
                 companion_visible_ = false;
                 SDL_Log("retro-hub: Majora's Mask companion could not update the inventory");
             }
         }
-        if (bytes.size() != 64 || bytes[1] != 0) continue;
+        if (bytes.size() != 72 || bytes[1] != 0) continue;
         std::copy_n(bytes.begin() + 16, companion_inventory_.size(), companion_inventory_.begin());
         const bool open = bytes[2] == 0 && bytes[3] == 6;
         companion_can_open_ = bytes[3] == 0 && bytes[14] == 0 && bytes[15] == 0;
-        for (unsigned button = 0; button < 3; ++button) {
-            const auto item = bytes[7 + button];
-            const auto slot = bytes[11 + button];
-            if (companion_visible_ && open && item != 0xff &&
-                (item != companion_items_[button] || slot != companion_slots_[button])) {
+        // KaleidoScope completes one selected assignment. Its native display
+        // may temporarily swap two entries. Only the selected action goes to OoT.
+        const bool equipping = bytes[65] == 3 || bytes[65] == 15;
+        if (companion_visible_ && open && companion_equipping_ && bytes[65] == 0) {
+            const auto item = bytes[67];
+            const auto slot = bytes[69];
+            const auto button = bytes[71];
+            if (bytes[66] == 0 && bytes[68] == 0 && bytes[70] == 0 && button < 3 && slot < 48 && item < 0x50) {
                 if (++companion_ticket_ == 0) ++companion_ticket_;
                 companion_equips_.push_back({1, companion_ticket_, std::uint8_t(button + 1), slot, item});
             }
-            companion_items_[button] = item;
-            companion_slots_[button] = slot;
         }
+        companion_equipping_ = open && equipping;
         if (!open) companion_visible_ = false;
         if (open && !companion_ready_)
             SDL_Log("retro-hub: original Majora's Mask pause menu ready");
         companion_ready_ = open;
     }
-    if (pause_companion_.take_frame()) {
+    if (pause_companion_.take_frame() && companion_visible_ && !companion_sync_pending_) {
         const auto* frame = pause_companion_.frame_info();
         if (frame && frame->width && frame->height && frame->pixel_format == RCORE_PIXEL_RGBA8) {
-            companion_picture_.upload(pause_companion_.frame_pixels(), frame->width, frame->height,
-                                      frame->aspect_num, frame->aspect_den);
+            constexpr unsigned width = 320, height = 240;
+            const auto* pixels = static_cast<const std::uint8_t*>(pause_companion_.frame_pixels());
+            companion_panel_.resize(width * height * 2);
+            for (unsigned y = 0; y < height; ++y) {
+                const auto row = std::size_t(y * frame->height / height) * frame->width;
+                for (unsigned x = 0; x < width; ++x) {
+                    const auto* src = pixels + 4 * (row + x * frame->width / width);
+                    const auto pixel = (src[0] >> 3) << 11 | (src[1] >> 3) << 6 | (src[2] >> 3) << 1 | 1;
+                    const auto dst = 2 * (y * width + x);
+                    companion_panel_[dst] = static_cast<std::uint8_t>(pixel >> 8);
+                    companion_panel_[dst + 1] = static_cast<std::uint8_t>(pixel);
+                }
+            }
         }
     }
     if (!companion_ready_ && pause_companion_.can_grant()) {
@@ -676,6 +691,11 @@ bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
         if (toggle && !companion_toggle_held_ && companion_main_paused_ && companion_ready_) {
             companion_visible_ = !companion_visible_;
             companion_sync_pending_ = companion_visible_;
+            companion_panel_.clear();
+        }
+        if (companion_visible_ && (pads[0].buttons & RCORE_PAD_START)) {
+            companion_visible_ = companion_sync_pending_ = false;
+            companion_panel_.clear();
         }
         companion_toggle_held_ = toggle;
         if (toggle && companion_main_paused_) pads[0].axes[RCORE_AXIS_RY] = 0;
@@ -703,7 +723,7 @@ bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
                         return false;
                     }
                 }
-                std::array<std::uint8_t, 49> update{};
+                std::array<std::uint8_t, 55> update{};
                 update[0] = 2;
                 std::copy(companion_inventory_.begin(), companion_inventory_.end(), update.begin() + 1);
                 // The ROM preparer supplies the stock slot and the native MM ID.
@@ -718,6 +738,46 @@ bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
                     if (id == 0x12 && item >= 0x14 && item <= 0x20)
                         target = companion_inventory_map_[48 + item - 0x14];
                     if (source < 16) update[25 + slot] = main_inventory_[24 + source];
+                }
+                // Seed the native MM page's equipped highlights from OoT.
+                // Subsequent changes are requests against those same C slots.
+                for (unsigned button = 0; button < 3; ++button) {
+                    auto item = std::uint8_t{0xff};
+                    auto slot = std::uint8_t{0xff};
+                    const auto special = main_special_[button];
+                    const auto native = main_items_[button];
+                    if (special >= 1 && special <= 4) {
+                        item = 0x31 + special;
+                    } else if (special >= 0x36 && special <= 0x49) {
+                        item = special;
+                    }
+                    if (item != 0xff) {
+                        const auto first = companion_inventory_map_.begin() + 61;
+                        const auto found = std::find(first, companion_inventory_map_.end(), item);
+                        if (found != companion_inventory_map_.end()) slot = 24 + (found - first);
+                    } else if (special == 0x4a || special == 0x4b) {
+                        slot = 22 + (special - 0x4a);
+                        item = update[1 + slot];
+                    } else if (special) {
+                        if (const auto found = std::find(update.begin() + 1, update.begin() + 25, special);
+                            found != update.begin() + 25) {
+                            item = special;
+                            slot = found - (update.begin() + 1);
+                        }
+                    } else if (native >= 0x38 && native <= 0x3a) {
+                        item = 0x4a + (native - 0x38);
+                        slot = 1; // The elemental-arrow item is equipped in the bow slot.
+                    } else if (native != 0xff) {
+                        for (unsigned idx = 0; idx < 24; ++idx) {
+                            if (idx >= 2 && idx <= 4) continue;
+                            if (companion_inventory_map_[2 * idx] != main_slots_[button]) continue;
+                            item = update[1 + idx];
+                            if (item != 0xff) slot = idx;
+                            break;
+                        }
+                    }
+                    update[49 + button] = item;
+                    update[52 + button] = slot;
                 }
                 if (!pause_companion_.send_accessory(0, 1, update.data(), update.size())) {
                     companion_visible_ = companion_sync_pending_ = false;
@@ -734,7 +794,7 @@ bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
 #endif
             // The OoT pause state and its displayed picture are retained.
             // A sent request may need several fields to reach a pause update.
-            companion_only = companion_equips_.empty() && !companion_equip_in_flight_;
+            companion_only = companion_panel_.empty() && companion_equips_.empty() && !companion_equip_in_flight_;
             if (companion_only) {
                 ++companion_only_fields_;
                 companion_only_target_ = pause_companion_.frames_granted();
@@ -745,12 +805,28 @@ bool PlaySession::grant_gameplay(rcore_pad pads[RCORE_MAX_SEATS]) {
             }
         }
         if (!companion_only && !request_world) {
-            if (!companion_equip_in_flight_ && !companion_equips_.empty()) {
+            if (!companion_visible_ && companion_panel_published_) {
+                const std::uint8_t dismiss[] = {6};
+                if (!link_.send_accessory(0, 1, dismiss, sizeof(dismiss))) return false;
+                companion_panel_published_ = false;
+            } else if (!companion_equip_in_flight_ && !companion_equips_.empty()) {
                 const auto& equipment = companion_equips_.front();
                 if (link_.send_accessory(0, 1, equipment.data(), equipment.size())) {
                     companion_equip_in_flight_ = equipment;
                     companion_equips_.pop_front();
                 }
+            } else if (companion_visible_ && !companion_panel_.empty()) {
+                std::vector<std::uint8_t> packet(2 + chunk);
+                packet[0] = 4;
+                for (unsigned part = 0; part < 3; ++part) {
+                    packet[1] = static_cast<std::uint8_t>(part);
+                    std::copy_n(companion_panel_.begin() + part * chunk, chunk, packet.begin() + 2);
+                    if (!link_.send_accessory(0, 1, packet.data(), packet.size())) return false;
+                }
+                const std::uint8_t publish[] = {5};
+                if (!link_.send_accessory(0, 1, publish, sizeof(publish))) return false;
+                companion_panel_published_ = true;
+                companion_panel_.clear();
             } else {
                 link_.send_accessory(0, 1, snapshot, sizeof(snapshot));
             }
@@ -1021,7 +1097,6 @@ void PlaySession::draw() {
     const bool grey = paused() && !overlay::enabled();
     const ImU32 tint = grey ? IM_COL32(110, 110, 110, 255) : IM_COL32_WHITE;
     picture_.draw(bg, tint);
-    if (companion_visible_ && !companion_sync_pending_) companion_picture_.draw(bg, tint);
     switch (link_.state()) {
         case corelink::LinkState::Starting:
         case corelink::LinkState::Idle:
@@ -1743,23 +1818,6 @@ std::string PlaySession::review_picture() {
     std::uint32_t width = 0, height = 0;
     auto pixels = picture_.snapshot(width, height);
     if (pixels.empty()) return {};
-    if (companion_visible_ && !companion_sync_pending_) {
-        std::uint32_t menu_width = 0, menu_height = 0;
-        const auto menu = companion_picture_.snapshot(menu_width, menu_height);
-        if (!menu.empty()) {
-            const auto scaled_width = std::min(width, height * menu_width / menu_height);
-            const auto left = (width - scaled_width) / 2;
-            for (std::uint32_t y = 0; y < height; ++y) {
-                const auto src_y = y * menu_height / height;
-                for (std::uint32_t x = 0; x < scaled_width; ++x) {
-                    const auto src_x = x * menu_width / scaled_width;
-                    const auto src = 4 * (std::size_t(src_y) * menu_width + src_x);
-                    const auto dst = 4 * (std::size_t(y) * width + left + x);
-                    std::copy_n(menu.data() + src, 4, pixels.data() + dst);
-                }
-            }
-        }
-    }
     auto ppm = "P6\n" + std::to_string(width) + ' ' + std::to_string(height) + "\n255\n";
     ppm.reserve(ppm.size() + std::size_t(width) * height * 3);
     for (std::size_t i = 0; i + 3 < pixels.size(); i += 4)
@@ -1800,7 +1858,8 @@ void PlaySession::shutdown() {
     companion_equip_in_flight_.reset();
     companion_world_.clear();
     companion_world_requested_ = false;
-    companion_picture_.release();
+    companion_panel_.clear();
+    companion_panel_published_ = false;
     finish_replay_preview();
     if (!base_workspace_.empty()) {
         std::error_code ec;
