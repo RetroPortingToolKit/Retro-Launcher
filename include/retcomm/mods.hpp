@@ -81,6 +81,7 @@ struct ModPackageInfo {
     std::vector<std::string> bases;
     // N64 presentation controls stay local when a match supplies gameplay mods.
     bool presentation_only = false;
+    bool has_cartridge_patches = false;
     // A package whose manifest declares no [[feature]] is an all-or-nothing
     // one; state.toml carries its switch as [[package]] enabled.
     bool enabled = false;

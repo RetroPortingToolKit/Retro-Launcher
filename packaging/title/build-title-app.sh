@@ -117,8 +117,8 @@ try:
     t = json.load(open(sys.argv[1]))
 except Exception as e:
     sys.exit(f"title.json: {e}")
-if not isinstance(t, dict) or t.get("schema") != 1:
-    sys.exit("title.json: schema must be 1")
+if not isinstance(t, dict) or t.get("schema") not in (1, 2):
+    sys.exit("title.json: schema must be 1 or 2")
 tid = t.get("id", "")
 if not re.fullmatch(r"[a-z0-9_-]+", tid or ""):
     sys.exit(f"title.json: id '{tid}' must match [a-z0-9_-]+")
@@ -249,7 +249,7 @@ stage_hub() { # <dest dir for the binaries> <dest dir for assets>
   shopt -u nullglob
   [[ -f "${HUB_DIR}/retcomm.png" ]] && cp -p "${HUB_DIR}/retcomm.png" "${res}/"
   [[ -f "${HUB_DIR}/LICENSE" ]] && cp -p "${HUB_DIR}/LICENSE" "${res}/"
-  for kind in fonts platforms controllers setup licenses; do
+  for kind in fonts platforms controllers setup licenses assets; do
     [[ -d "${HUB_DIR}/${kind}" ]] && cp -pR "${HUB_DIR}/${kind}" "${res}/${kind}"
   done
   [[ -f "${res}/fonts/LatoLatin-Regular.ttf" ]] ||

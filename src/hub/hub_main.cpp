@@ -8,6 +8,9 @@
 #include "hub/hub_play.hpp"
 #include "hub/hub_game_control_socket.hpp"
 #include "hub/hub_title.hpp"
+#if defined(RECOMP_LAUNCHER)
+#include "hub/hub_n64_recomp_ui.hpp"
+#endif
 #include "hub/hub_vru.hpp"
 #include "hub/hub_vru_mic.hpp"
 #include "hub/hub_update.hpp"
@@ -10540,6 +10543,32 @@ retcomm::ResolvedRunner resolve_title_runner(const DirectPlay& d, const retcomm:
     return rr;
 }
 
+std::string validate_recomp_ui_title(const DirectPlay& d, const retcomm::ResolvedRunner& rr) {
+#if defined(RECOMP_LAUNCHER)
+    if (!d.title.has_rom || !d.title.rom.has_size || d.title.rom.sha256.empty() || d.args.package.empty())
+        return "recomp-ui needs a game package and the cartridge's size and SHA-256.";
+    std::error_code ec;
+    if (!fs::is_regular_file(d.args.package, ec)) return "The game package is missing.";
+    if (rr.path.empty()) return "recomp-ui needs a compatible Retro Runtime runner.";
+    const auto core = retcomm::hub::describe_core(rr.path, d.args.core, {}, -1);
+    if (!core.ok) return core.error;
+    constexpr std::string_view hle = "+graphics.hle";
+    if (core.core_id != "n64llr" || core.core_version.size() < hle.size() ||
+        core.core_version.compare(core.core_version.size() - hle.size(), hle.size(), hle) != 0)
+        return "recomp-ui requires an n64llr HLE core. Loaded " + core.core_id + " " + core.core_version;
+    if (std::none_of(core.options.begin(), core.options.end(), [](const auto& opt) {
+            return opt.key == "system.runtime_mods_only";
+        }))
+        return "This n64llr core lacks runtime-only mod support.";
+    std::fprintf(stderr, "recomp-ui: %s %s\n", core.core_id.c_str(), core.core_version.c_str());
+    return {};
+#else
+    (void)d;
+    (void)rr;
+    return "This build of Retro Launcher does not include recomp-ui.";
+#endif
+}
+
 // `retro-hub --check-title`: resolve everything a launch would and print it,
 // `key value` per line, no window. Exit 0 when title, core, package and runner
 // resolve; a ROM that is merely absent prints `rom none` and is not a failure,
@@ -10582,6 +10611,13 @@ int run_check_title(const DirectPlay& d, const fs::path& exe_dir) {
     } else if (!d.args.package.empty() && rr.game_package == 0) {
         bad("the runner " + path_utf8(rr.path) + " cannot load a game package (no 'game_package 1')");
         ok = false;
+    }
+    if (d.title.recomp_ui) {
+        line("launcher", "recomp-ui");
+        if (const auto error = validate_recomp_ui_title(d, rr); !error.empty()) {
+            bad(error);
+            ok = false;
+        }
     }
     if (d.rom.refused) {
         line("rom", "refused");
@@ -18970,6 +19006,9 @@ int print_hub_version() {
     std::printf("direct_mode_flags --run-core --package --rom --title-dir --tpak1-rom "
                 "--tpak1-save --no-gl --opt --boot --title --core --runner --hub --check-title\n");
     std::printf("title_app %d\n", kTitleAppRevision);
+#if defined(RECOMP_LAUNCHER)
+    std::printf("n64_recomp_ui 1\n");
+#endif
     std::printf("updates %d\n", kUpdatesRevision);
     // resolve_runner (src/update/runtime_update.cpp): the override, else the
     // newest of the bundled runner and the ones the runtime updater installed.
@@ -19038,7 +19077,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "retro-hub: dev_runner_path %s does not exist; ignored\n",
                              early.dev_runner_path.c_str());
         }
-        if (direct.hub.empty() && !std::getenv("RETRO_HUB_REEXEC")) {
+        if (!direct.title.recomp_ui && direct.hub.empty() && !std::getenv("RETRO_HUB_REEXEC")) {
             const fs::path dev_hub = retro::corelink::utf8_path(early.dev_hub_path);
             if (!early.dev_hub_path.empty() && fs::is_regular_file(dev_hub, ec)) {
                 // Handed over to like an updated hub, from any build: it was
@@ -19092,6 +19131,46 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "retro-hub: --run-core needs --rom <image>\n");
         return 2;
     }
+    if (direct.title.recomp_ui && direct.title_error.empty()) {
+        const auto paths = retcomm::hub::title_paths(direct.data.dir);
+        const auto runner = resolve_title_runner(direct, paths, self_dir);
+        const auto error = validate_recomp_ui_title(direct, runner);
+        if (!error.empty() || (direct.boot && direct.args.rom.empty())) {
+            const auto message = error.empty() ? "Supply the original cartridge with --rom." : error;
+            std::fprintf(stderr, "retro-hub: %s\n", message.c_str());
+            if (!direct.boot)
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, direct.title.name.c_str(),
+                                         message.c_str(), nullptr);
+            return 2;
+        }
+#if defined(RECOMP_LAUNCHER)
+        if (!direct.boot) {
+            auto title = direct.title;
+            title.title_dir = direct.args.title_dir;
+            auto config = retcomm::load_app_config(paths.config_path);
+            const bool fullscreen = config.fullscreen;
+            const auto assets = self_dir.parent_path() / "Resources" / "assets";
+            std::error_code ec;
+            std::string ui_error;
+            const auto result = retcomm::hub::show_n64_recomp_ui(title, direct.data.dir,
+                fs::is_directory(assets, ec) ? assets : self_dir / "assets",
+                direct.args.rom, config.fullscreen, ui_error);
+            if (result == retcomm::hub::RecompUiResult::Error ||
+                (fullscreen != config.fullscreen &&
+                 !retcomm::save_app_config(paths.config_path, config, &ui_error))) {
+                std::fprintf(stderr, "retro-hub: %s\n", ui_error.c_str());
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title.name.c_str(), ui_error.c_str(), nullptr);
+                return 2;
+            }
+            if (result == retcomm::hub::RecompUiResult::Quit) return 0;
+        }
+#endif
+        direct.boot = true;
+        direct.args.options["system.startup"] = "hle";
+        direct.args.options["audio.hle_audio"] = "on";
+        direct.args.options["system.runtime_mods_only"] = "on";
+        direct.args.options["system.romhack"] = "";
+    }
 #endif
 
     // Steam only reads its screen-keyboard hint at startup.
@@ -19128,12 +19207,12 @@ int main(int argc, char** argv) {
     // back into the logical 1280x800 this UI is written against.
     SDL_WindowFlags window_flags =
         SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    if (direct.active && direct.boot && SDL_getenv("RETCOMM_DIRECT_SCENARIO_DIR") &&
+    if ((direct.active || direct.title_mode) && direct.boot && SDL_getenv("RETCOMM_DIRECT_SCENARIO_DIR") &&
         SDL_getenv("RETCOMM_DIRECT_SCENARIO_HIDDEN"))
         window_flags |= SDL_WINDOW_HIDDEN;
     #if defined(RETCOMM_HUB_HAVE_PLAY)
     const char* hide_control_window = std::getenv("RETCOMM_GAME_CONTROL_HIDDEN");
-    if (direct.active && direct.boot && !direct.args.rom.empty() &&
+    if ((direct.active || direct.title_mode) && direct.boot && !direct.args.rom.empty() &&
         std::getenv("RETCOMM_GAME_CONTROL_PORT") && hide_control_window &&
         std::strcmp(hide_control_window, "1") == 0)
         window_flags |= SDL_WINDOW_HIDDEN;
@@ -19143,7 +19222,11 @@ int main(int argc, char** argv) {
     // under the status and navigation bars.
     window_flags |= SDL_WINDOW_FULLSCREEN;
     #endif
-    SDL_Window* window = SDL_CreateWindow("Retro Launcher", 1280, 800, window_flags);
+    const char* window_name = "Retro Launcher";
+#if defined(RETCOMM_HUB_HAVE_PLAY)
+    if (direct.title.recomp_ui && direct.title_error.empty()) window_name = direct.title.name.c_str();
+#endif
+    SDL_Window* window = SDL_CreateWindow(window_name, 1280, 800, window_flags);
     if (!window) {
         std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
         return 1;

@@ -90,7 +90,7 @@ function Get-Prop($Object, [string]$Name) {
     if ($p) { return $p.Value }
     return $null
 }
-if ((Get-Prop $meta "schema") -ne 1) { Fail "title.json: schema must be 1" }
+if ((Get-Prop $meta "schema") -notin @(1, 2)) { Fail "title.json: schema must be 1 or 2" }
 $Id = [string](Get-Prop $meta "id")
 if ($Id -notmatch '^[a-z0-9_-]+$') { Fail "title.json: id '$Id' must match [a-z0-9_-]+" }
 if (-not (Get-Prop $meta "core")) { Fail "title.json: 'core' is required" }
@@ -175,7 +175,7 @@ try {
         $p = Join-Path $HubDir $f
         if (Test-Path $p) { Copy-Item -LiteralPath $p -Destination $Stage }
     }
-    foreach ($kind in @("fonts", "platforms", "controllers", "setup", "licenses")) {
+    foreach ($kind in @("fonts", "platforms", "controllers", "setup", "licenses", "assets")) {
         $p = Join-Path $HubDir $kind
         if (Test-Path $p -PathType Container) { Copy-Item -LiteralPath $p -Destination (Join-Path $Stage $kind) -Recurse }
     }

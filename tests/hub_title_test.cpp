@@ -86,9 +86,15 @@ int main(int argc, char** argv) {
           "found beside the exe");
     check(find_bundled_title(dir).empty(), "none where there is none");
 
-    write(dir / "t2" / "title.json", R"({"schema": 2, "id": "x", "core": "c.so"})");
-    check(!load_title(dir / "t2", t, &err) && err.find("schema 2") != std::string::npos,
+    write(dir / "t2" / "title.json", R"({"schema": 3, "id": "x", "core": "c.so"})");
+    check(!load_title(dir / "t2", t, &err) && err.find("schema 3") != std::string::npos,
           "a newer schema is refused");
+    write(dir / "recomp-ui" / "title.json",
+          R"({"schema":2,"id":"x","platform":"n64","core":"c.so","launcher":"recomp-ui"})");
+    check(load_title(dir / "recomp-ui", t, &err) && t.recomp_ui, "select recomp-ui for an N64 title");
+    write(dir / "recomp-ui" / "title.json",
+          R"({"schema":1,"id":"x","platform":"n64","core":"c.so","launcher":"recomp-ui"})");
+    check(!load_title(dir / "recomp-ui", t, &err), "recomp-ui requires schema 2");
     write(dir / "t3" / "title.json", R"({"schema": 1, "id": "Bad Id", "core": "c.so"})");
     check(!load_title(dir / "t3", t, &err), "an id outside [a-z0-9_-] is refused");
     write(dir / "t4" / "title.json", R"({"schema": 1, "id": "x", "core": "../c.so"})");

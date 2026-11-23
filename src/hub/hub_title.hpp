@@ -30,7 +30,7 @@ namespace retcomm::hub {
 namespace fs = std::filesystem;
 
 // The title.json schema this hub reads. A greater one is refused.
-constexpr int kTitleSchema = 1;
+constexpr int kTitleSchema = 2;
 
 struct TitleRom {
     std::vector<std::string> file_names; // looked for beside the app, then in <data>/roms
@@ -45,6 +45,7 @@ struct TitleInfo {
     fs::path root; // the directory holding it; relative paths resolve here
     int schema = 0;
     std::string id, name, version, platform;
+    bool recomp_ui = false;
     fs::path core;      // absolute
     fs::path package;   // absolute, or empty
     fs::path title_dir; // absolute: `title_dir`, else the package's (or core's) directory

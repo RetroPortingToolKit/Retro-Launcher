@@ -119,6 +119,8 @@ $cmakeArgs = @("-S", $Root, "-B", $Build, "-G", $generator,
     "-DCMAKE_BUILD_TYPE=$Config",
     "-DRETCOMM_COMMIT=$commit")
 if ($Runtime) { $cmakeArgs += "-DRETCOMM_RUNTIME_DIR=$Runtime" }
+if ($env:RETCOMM_RECOMP_UI_DIR) { $cmakeArgs += "-DRETCOMM_RECOMP_UI_DIR=$env:RETCOMM_RECOMP_UI_DIR" }
+else { $cmakeArgs += "-URETCOMM_RECOMP_UI_DIR" }
 if ($ReleaseVersion) { $cmakeArgs += @("-DRETCOMM_VERSION=$ReleaseVersion", "-DRETCOMM_RELEASE_BUILD=ON") }
 if ($generator -like "Visual Studio*") { $cmakeArgs += @("-A", $(if ($Arch -eq "arm64") { "ARM64" } else { "x64" })) }
 Say "$Platform, $Config, build $Build"
@@ -154,6 +156,9 @@ foreach ($d in @((Join-Path $Build "vcpkg_installed\$Triplet\bin"), (Join-Path $
 }
 $Assets = Join-Path $Stage "share\retcomm"
 Copy-Item (Join-Path $Assets "retcomm.png") $Out
+if (Test-Path (Join-Path $Stage "bin\assets") -PathType Container) {
+    Copy-Item -Recurse (Join-Path $Stage "bin\assets") (Join-Path $Out "assets")
+}
 foreach ($kind in @("fonts", "platforms", "controllers", "setup")) {
     Copy-Item -Recurse (Join-Path $Assets $kind) (Join-Path $Out $kind)
 }

@@ -714,6 +714,7 @@ bool read_n64lle_manifest(const fs::path& path, ModPackageInfo& out, std::string
         std::string id;
         if (key.empty()) {
             count_patch();
+            if (section_id(section, "patch", &id)) out.has_cartridge_patches = true;
             if (section_id(section, "feature", &id)) {
                 ModFeatureInfo f;
                 f.id = id;

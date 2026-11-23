@@ -135,6 +135,11 @@ cmake_args=(
   "-DCMAKE_BUILD_TYPE=${CONFIG}"
   "-DRETCOMM_COMMIT=${COMMIT}"
 )
+if [[ -n "${RETCOMM_RECOMP_UI_DIR:-}" ]]; then
+  cmake_args+=("-DRETCOMM_RECOMP_UI_DIR=${RETCOMM_RECOMP_UI_DIR}")
+else
+  cmake_args+=(-URETCOMM_RECOMP_UI_DIR)
+fi
 if [[ -n "${RUNTIME}" ]]; then
   cmake_args+=("-DRETCOMM_RUNTIME_DIR=${RUNTIME}")
 else
@@ -197,6 +202,9 @@ while IFS=$'\t' read -r src dst mode; do
   chmod "${mode}" "${OUT}/${dst}"
 done <<<"${entries}"
 cp "${ROOT}/LICENSE" "${OUT}/LICENSE"
+if [[ -d "${STAGE}/bin/assets" ]]; then
+  cp -R "${STAGE}/bin/assets" "${OUT}/assets"
+fi
 cp -L "${RUNNER_SRC}" "${OUT}/retro-core-runner"
 chmod 0755 "${OUT}/retro-core-runner"
 for lib in ${RUNNER_LIBS[@]+"${RUNNER_LIBS[@]}"}; do

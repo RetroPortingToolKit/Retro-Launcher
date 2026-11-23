@@ -27,6 +27,7 @@ set(RETCOMM_COMMIT "" CACHE STRING "Git commit the build is from (empty: unknown
 # local one, which offers Direct mode's Developer page and developer paths
 # (`build local|release` in `retro-hub --version`).
 option(RETCOMM_RELEASE_BUILD "A CI release build (hides Direct mode's developer tools)" OFF)
+set(RETCOMM_RECOMP_UI_DIR "" CACHE PATH "recomp-ui checkout for optional Nintendo 64 title apps")
 set(RETCOMM_GITHUB_SLUG "RetroPortingToolKit/Retro-Launcher" CACHE STRING
     "GitHub owner/repo used for self-update")
 set(RETCOMM_CATALOG_GITHUB_REPO "RetroPortingToolKit/Retro-Catalog" CACHE STRING
@@ -494,6 +495,17 @@ if(RETCOMM_HAVE_SDL3 AND RETCOMM_IMGUI_READY)
             ${CMAKE_CURRENT_SOURCE_DIR}/../recomp-ui/src/third_party)
     endif()
     target_link_libraries(retro-hub PRIVATE retcomm_core retcomm_imgui)
+    if(RETCOMM_RECOMP_UI_DIR)
+        if(NOT EXISTS "${RETCOMM_RECOMP_UI_DIR}/recomp_ui.cmake")
+            message(FATAL_ERROR "RETCOMM_RECOMP_UI_DIR must name a recomp-ui checkout")
+        endif()
+        set(RECOMP_UI_SDL3 ON)
+        set(RECOMP_UI_ENABLE_MODS ON)
+        include("${RETCOMM_RECOMP_UI_DIR}/recomp_ui.cmake")
+        recomp_target_launcher_ui(retro-hub CONSOLE n64 HOST_IMGUI IMGUI_DIR "${RETCOMM_IMGUI_DIR}")
+        target_sources(retro-hub PRIVATE src/hub/hub_n64_recomp_ui.cpp)
+        install(DIRECTORY "$<TARGET_FILE_DIR:retro-hub>/assets" DESTINATION bin)
+    endif()
     if(ANDROID)
         target_link_libraries(retro-hub PRIVATE log)  # the activity log, mirrored to logcat
     endif()

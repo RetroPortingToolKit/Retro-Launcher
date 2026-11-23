@@ -129,6 +129,11 @@ bool load_title(const fs::path& path, TitleInfo& out, std::string* error) {
         if (out.name.empty()) out.name = out.id;
         out.version = j.value("version", "");
         out.platform = j.value("platform", "");
+        const std::string launcher = j.value("launcher", "retro");
+        if (launcher != "retro" && launcher != "recomp-ui") return fail("unknown launcher: " + launcher);
+        out.recomp_ui = launcher == "recomp-ui";
+        if (out.recomp_ui && (out.platform != "n64" || out.schema < 2))
+            return fail("recomp-ui needs a schema 2 Nintendo 64 title");
         std::string err;
         if (!payload_path(out.root, j.value("core", ""), out.core, &err, "core")) return fail(err);
         if (j.contains("package") && !j["package"].is_null()) {
