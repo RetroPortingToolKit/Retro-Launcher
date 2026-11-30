@@ -90,8 +90,11 @@ int main(int argc, char** argv) {
     check(!load_title(dir / "t2", t, &err) && err.find("schema 3") != std::string::npos,
           "a newer schema is refused");
     write(dir / "recomp-ui" / "title.json",
-          R"({"schema":2,"id":"x","platform":"n64","core":"c.so","launcher":"recomp-ui"})");
-    check(load_title(dir / "recomp-ui", t, &err) && t.recomp_ui, "select recomp-ui for an N64 title");
+          R"json({"schema":2,"id":"x","platform":"n64","core":"c.so","launcher":"recomp-ui",
+                  "players":2,"boxart_name":"Test Cart (USA) (En,Ja)"})json");
+    check(load_title(dir / "recomp-ui", t, &err) && t.recomp_ui &&
+          t.players == 2 && t.boxart_name == "Test Cart (USA) (En,Ja)",
+          "read the N64 frontend, seat count and catalog cover name");
     write(dir / "recomp-ui" / "title.json",
           R"({"schema":1,"id":"x","platform":"n64","core":"c.so","launcher":"recomp-ui"})");
     check(!load_title(dir / "recomp-ui", t, &err), "recomp-ui requires schema 2");

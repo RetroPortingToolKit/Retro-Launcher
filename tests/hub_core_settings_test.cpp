@@ -144,7 +144,7 @@ void test_bindings(const fs::path& dir) {
     PlatformInput in;
     in.deadzone_pct = 12;
     in.seats[0] = {SeatAssign::Keyboard, "", ""};
-    in.seats[1] = {SeatAssign::Gamepad, "03000000de280000ff11000001000000", "Steam Pad"};
+    in.seats[1] = {SeatAssign::Gamepad, "03000000de280000ff11000001000000", "Steam Pad", 1};
     in.seats[3] = {SeatAssign::None, "", ""};
     in.maps[1].pad[static_cast<int>(PadTarget::South)] = {PadSource::Button, SDL_GAMEPAD_BUTTON_EAST};
     in.maps[1].pad[static_cast<int>(PadTarget::R3)] = {};
@@ -176,6 +176,13 @@ void test_seat_plan() {
     check(p[1].pad == 0 && p[0].pad == 1, "a Gamepad seat claims its pad before Auto seats");
     p = plan_seats(in, {"g2"});
     check(!p[1].connected() && p[0].pad == 0, "a Gamepad seat whose pad is absent is unplugged");
+    in.seats[0] = {SeatAssign::Gamepad, "g1", "Controller (2)", 1};
+    p = plan_seats(in, {"g1", "g1"});
+    check(p[0].pad == 1 && p[1].pad == 0, "a specific device claims its occurrence before a GUID-only seat");
+    in.seats[1] = {SeatAssign::Gamepad, "g1", "Controller", 0};
+    p = plan_seats(in, {"g1", "g1"});
+    check(p[0].pad == 1 && p[1].pad == 0, "identical controllers remain distinct when selected in reverse order");
+    in.seats[0] = {SeatAssign::Auto};
 
     in.seats[2] = {SeatAssign::Keyboard, "", ""};
     p = plan_seats(in, {});

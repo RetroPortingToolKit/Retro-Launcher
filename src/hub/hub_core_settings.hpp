@@ -177,8 +177,10 @@ struct SeatAssign {
     Source source = Auto;
     std::string guid; // SDL GUID string, Gamepad only
     std::string name; // what the pad called itself when it was chosen
+    int guid_index = -1; // occurrence among matching live pads, or first unclaimed
     bool operator==(const SeatAssign& o) const {
-        return source == o.source && guid == o.guid && name == o.name;
+        return source == o.source && guid == o.guid && name == o.name &&
+               guid_index == o.guid_index;
     }
     bool operator!=(const SeatAssign& o) const { return !(*this == o); }
 };

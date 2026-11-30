@@ -134,6 +134,12 @@ bool load_title(const fs::path& path, TitleInfo& out, std::string* error) {
         out.recomp_ui = launcher == "recomp-ui";
         if (out.recomp_ui && (out.platform != "n64" || out.schema < 2))
             return fail("recomp-ui needs a schema 2 Nintendo 64 title");
+        if (j.contains("players")) {
+            if (!j["players"].is_number_integer()) return fail("players must be an integer");
+            out.players = j["players"].get<int>();
+            if (out.players < 1 || out.players > 4) return fail("players must be 1 through 4");
+        }
+        out.boxart_name = j.value("boxart_name", "");
         std::string err;
         if (!payload_path(out.root, j.value("core", ""), out.core, &err, "core")) return fail(err);
         if (j.contains("package") && !j["package"].is_null()) {

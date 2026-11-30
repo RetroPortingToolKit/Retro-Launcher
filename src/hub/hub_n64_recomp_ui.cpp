@@ -1,6 +1,7 @@
 #include "hub/hub_n64_recomp_ui.hpp"
 
 #include "hub/hub_core_settings.hpp"
+#include "hub/hub_boxart.hpp"
 #include "launcher_profile.h"
 #include "retcomm/mods.hpp"
 #include "transport.hpp"
@@ -15,6 +16,56 @@ namespace {
 
 constexpr char kDiagnostics[] = "n64.gameplay-diagnostics";
 constexpr char kRecord[] = "record";
+
+struct ConnectedPads {
+    std::vector<SDL_JoystickID> ids;
+    std::vector<std::string> guids;
+
+    ConnectedPads() {
+        int count = 0;
+        SDL_JoystickID* found = SDL_GetGamepads(&count);
+        if (!found) return;
+        ids.assign(found, found + count);
+        SDL_free(found);
+        for (const auto id : ids) guids.push_back(gamepad_guid_string(id));
+    }
+};
+
+SeatAssign selected_seat(const RecompLauncherCSettings& settings, int seat,
+                         const ConnectedPads& pads) {
+    if (settings.player_src[seat] == 0) return {SeatAssign::None};
+    if (settings.player_src[seat] == 1) return {SeatAssign::Keyboard};
+    const std::string guid = settings.player_gamepad_guid[seat];
+    if (guid.empty()) return {SeatAssign::Auto};
+    SeatAssign selected{SeatAssign::Gamepad, guid, ""};
+    const auto instance = settings.player_gamepad_instance[seat];
+    for (size_t i = 0; instance && i < pads.ids.size(); ++i) {
+        if (pads.ids[i] + 1 != instance || pads.guids[i] != guid) continue;
+        selected.guid_index = static_cast<int>(std::count(pads.guids.begin(),
+                                                         pads.guids.begin() + i, guid));
+        const char* name = SDL_GetGamepadNameForID(pads.ids[i]);
+        selected.name = name && *name ? name : "Controller";
+        if (selected.guid_index > 0)
+            selected.name += " (" + std::to_string(selected.guid_index + 1) + ")";
+        break;
+    }
+    return selected;
+}
+
+fs::path resolve_recomp_cover(const TitleInfo& title, const fs::path& data,
+                             const fs::path& rom) {
+    std::error_code ec;
+    if (fs::is_regular_file(title.boxart, ec)) return title.boxart;
+    Title entry;
+    entry.id = title.id;
+    entry.name = title.name;
+    entry.platform = title.platform;
+    entry.rom_identity.filenames = title.rom.file_names;
+    AppConfig config;
+    config.romm.sync_boxart = false;
+    config.prefer_local_boxart = false;
+    return ensure_remote_boxart(title_paths(data), config, entry, rom, title.boxart_name).path;
+}
 
 struct Launcher {
     const TitleInfo& title;
@@ -186,7 +237,11 @@ RecompUiResult show_n64_recomp_ui(const TitleInfo& title, const fs::path& data,
     launcher_profile_apply("n64", &game);
     game.name = title.name.c_str();
     game.has_renderer = game.has_antialiasing = game.has_supersampling = 0;
-    game.lock_device = game.hide_rebind = 1;
+    game.num_players = title.players;
+#if defined(RECOMP_LAUNCHER_HAS_HOST_CONTROLLER_SEATS)
+    game.host_controller_seats = 1;
+#endif
+    game.hide_rebind = 1;
     game.mods = &mods;
     game.host_persists_paths = 1;
     static const char* patterns[] = {"*.z64"};
@@ -204,13 +259,49 @@ RecompUiResult show_n64_recomp_ui(const TitleInfo& title, const fs::path& data,
     game.config_path = config.c_str();
     game.rom_cache_path = rom_config.c_str();
     const auto assets_path = retro::corelink::path_utf8(assets);
-    const auto artwork = retro::corelink::path_utf8(title.boxart);
+    const auto artwork = retro::corelink::path_utf8(resolve_recomp_cover(
+        title, data, retro::corelink::utf8_path(rom)));
     if (!artwork.empty()) game.boxart_path = artwork.c_str();
     recomp_launcher_set_game_version(title.version.c_str());
 
+    const auto input = load_platform_input(data, title.platform);
+    // Keep the SDL gamepad instance IDs alive across launcher teardown so the
+    // selected physical pad can be recorded before the normal game host starts.
+    const bool pads_initialized = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+    const ConnectedPads initial_pads;
+    const auto plan = plan_seats(input, initial_pads.guids);
+    for (int seat = 0; seat < game.num_players; ++seat) {
+        const auto& selected = input.seats[seat];
+        settings.player_src[seat] = selected.source == SeatAssign::None ? 0 :
+                                    selected.source == SeatAssign::Keyboard ? 1 : 2;
+        if (selected.source != SeatAssign::Gamepad) continue;
+        copy(settings.player_gamepad_guid[seat], selected.guid);
+        if (plan[seat].pad >= 0)
+            settings.player_gamepad_instance[seat] = initial_pads.ids[plan[seat].pad] + 1;
+#if defined(RECOMP_LAUNCHER_HAS_HOST_CONTROLLER_SEATS)
+        game.controller_names[seat] = selected.name.c_str();
+#endif
+    }
+    const auto initial_settings = settings;
     std::array<char, 4096> picked{};
+    recomp_launcher_set_preserve_sdl(pads_initialized);
     const int result = recomp_launcher_run_window((title.name + " Launcher").c_str(), &settings,
         &game, assets_path.c_str(), rom.c_str(), picked.data(), picked.size());
+    recomp_launcher_set_preserve_sdl(0);
+    auto updated = input;
+    if (result == RECOMP_LAUNCHER_RESULT_LAUNCH || result == RECOMP_LAUNCHER_RESULT_QUIT) {
+        const ConnectedPads current_pads;
+        for (int seat = 0; seat < game.num_players; ++seat) {
+            if (initial_settings.player_src[seat] == settings.player_src[seat] &&
+                std::string_view(initial_settings.player_gamepad_guid[seat]) == settings.player_gamepad_guid[seat] &&
+                initial_settings.player_gamepad_instance[seat] == settings.player_gamepad_instance[seat])
+                continue;
+            updated.seats[seat] = selected_seat(settings, seat, current_pads);
+        }
+    }
+    if (pads_initialized) SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    if (updated != input && !save_platform_input(data, title.platform, updated, &error))
+        return RecompUiResult::Error;
     if (result == RECOMP_LAUNCHER_RESULT_UNAVAILABLE) {
         error = "The recomp-ui launcher could not open.";
         return RecompUiResult::Error;

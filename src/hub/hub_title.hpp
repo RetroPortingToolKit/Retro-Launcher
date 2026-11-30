@@ -46,6 +46,7 @@ struct TitleInfo {
     int schema = 0;
     std::string id, name, version, platform;
     bool recomp_ui = false;
+    int players = 2;
     fs::path core;      // absolute
     fs::path package;   // absolute, or empty
     fs::path title_dir; // absolute: `title_dir`, else the package's (or core's) directory
@@ -60,6 +61,7 @@ struct TitleInfo {
     // instead of one fetched from libretro. Without the key, boxart.png /
     // .jpg / .jpeg beside title.json is used when present.
     fs::path boxart; // absolute, or empty
+    std::string boxart_name; // the remote cover's catalog name, if title.name differs
     // `update`: {"github": "owner/repo"}, where the port publishes releases.
     // The Update page compares the newest one to `version`; the game package
     // is built from the player's ROM, so nothing of the game is downloaded.

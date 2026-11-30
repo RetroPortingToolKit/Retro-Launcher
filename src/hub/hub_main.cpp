@@ -17260,9 +17260,10 @@ void start_direct_boxart(DirectHome& h, const HubModel& hub) {
     cfg.romm.sync_boxart = false;
     cfg.prefer_local_boxart = false;
     const fs::path rom = retro::corelink::utf8_path(h.d.args.rom);
-    h.boxart_job = std::async(std::launch::async, [paths = hub.paths, cfg, t, rom] {
+    h.boxart_job = std::async(std::launch::async,
+                             [paths = hub.paths, cfg, t, rom, cover = h.d.title.boxart_name] {
         const retcomm::hub::BoxartFetchResult r =
-            retcomm::hub::ensure_remote_boxart(paths, cfg, t, rom, "");
+            retcomm::hub::ensure_remote_boxart(paths, cfg, t, rom, cover);
         std::fprintf(stderr, "retro-hub: boxart: %s%s%s\n",
                      r.ok ? retro::corelink::path_utf8(r.path).c_str() : "none",
                      r.message.empty() ? "" : " -- ", r.message.c_str());

@@ -256,13 +256,18 @@ BoxartFetchResult fetch_libretro(const Paths& paths, const Title& title, const f
     src_cfg.romm.sync_boxart = false;
     const fs::path dest = boxart_cache_dir(paths, src_cfg) / (title.id + ".png");
     const auto names = boxart_name_candidates(title, rom_path, suggested_rom);
+    std::string repo(sys);
+    std::replace(repo.begin(), repo.end(), ' ', '_');
+    const std::string upstream = "https://raw.githubusercontent.com/libretro-thumbnails/" +
+                                 repo + "/master/Named_Boxarts/";
     std::string last_err;
     for (const auto& name : names) {
         const std::string file = libretro_sanitize_name(name) + ".png";
         const std::string url = std::string("https://thumbnails.libretro.com/") +
                                 url_encode(sys) + "/Named_Boxarts/" + url_encode(file);
         std::string err;
-        if (download_image_url(url, dest, {}, &err)) {
+        if (download_image_url(url, dest, {}, &err) ||
+            download_image_url(upstream + url_encode(file), dest, {}, &err)) {
             r.ok = true;
             r.path = dest;
             r.message = "Libretro: " + file;

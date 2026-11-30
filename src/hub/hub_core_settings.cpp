@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <fstream>
 #include <random>
 #include <sstream>
@@ -631,6 +632,10 @@ PlatformInput load_platform_input(const fs::path& data_dir, const std::string& p
                 else seat.source = SeatAssign::Auto;
             } else if (key == "guid") {
                 seat.guid = value;
+            } else if (key == "guid_index") {
+                std::int64_t index = -1;
+                if (parse_i64(value, index) && index >= 0 && index <= INT_MAX)
+                    seat.guid_index = static_cast<int>(index);
             } else if (key == "name") {
                 seat.name = value;
             } else if (key == "pak") {
@@ -673,6 +678,7 @@ bool save_platform_input(const fs::path& data_dir, const std::string& platform,
                 return false;
             }
             o << "guid = " << seat.guid << "\nname = " << seat.name << "\n";
+            if (seat.guid_index >= 0) o << "guid_index = " << seat.guid_index << "\n";
         }
         const SeatPak& pak = in.paks[static_cast<size_t>(n)];
         if (pak.kind == SeatPak::TransferPak) {
@@ -860,7 +866,20 @@ std::array<SeatPlan, kInputSeats> plan_seats(const PlatformInput& in,
     for (int n = 0; n < kInputSeats; ++n) {
         if (vru(n)) plan[static_cast<size_t>(n)].vru = true;
         const SeatAssign& seat = in.seats[static_cast<size_t>(n)];
-        if (vru(n) || seat.source != SeatAssign::Gamepad) continue;
+        if (vru(n) || seat.source != SeatAssign::Gamepad || seat.guid_index < 0) continue;
+        int occurrence = 0;
+        for (size_t i = 0; i < pad_guids.size(); ++i) {
+            if (pad_guids[i] != seat.guid || occurrence++ != seat.guid_index) continue;
+            if (!taken[i]) {
+                taken[i] = true;
+                plan[static_cast<size_t>(n)].pad = static_cast<int>(i);
+            }
+            break;
+        }
+    }
+    for (int n = 0; n < kInputSeats; ++n) {
+        const SeatAssign& seat = in.seats[static_cast<size_t>(n)];
+        if (vru(n) || seat.source != SeatAssign::Gamepad || seat.guid_index >= 0) continue;
         for (size_t i = 0; i < pad_guids.size(); ++i) {
             if (!taken[i] && pad_guids[i] == seat.guid) {
                 taken[i] = true;
