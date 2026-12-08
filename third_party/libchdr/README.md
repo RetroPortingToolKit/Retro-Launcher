@@ -14,7 +14,7 @@ The files here are the archive's files, unmodified. Only what the build
 compiles is kept: `unity.c`, `src/`, `include/`, and from `deps/` the decoders
 `unity.c` includes (`lzma-25.01`, `miniz-3.1.1`, `zstd-1.5.7`). Left out: the
 upstream CMake files, `tests/`, `.github/`, `cmake/`, the LZMA assembly, the
-upstream README and CHANGELOG. This README is the one added file.
+upstream README and CHANGELOG. This README and `deps/zstd-1.5.7/LICENSE` are the added files.
 
 How it is built: `CMakeLists.txt` target `retcomm_chdr`, one translation unit
 (`src/library/chdr_unity.c`) that includes `unity.c`, with
@@ -30,5 +30,5 @@ function libchdr's miniz exports to a `chdr_` name, so the launcher's own miniz
 | libchdr | BSD-3-Clause | `LICENSE.txt` |
 | LZMA SDK 25.01 (`deps/lzma-25.01`) | public domain | `deps/lzma-25.01/LICENSE` |
 | miniz 3.1.1 (`deps/miniz-3.1.1`) | MIT | header of `deps/miniz-3.1.1/miniz.c` |
-| Zstandard 1.5.7 decoder (`deps/zstd-1.5.7`) | BSD-3-Clause or GPLv2, at the user's choice | named in the header of `zstddeclib.c`; the licence file itself is not in libchdr's archive |
+| Zstandard 1.5.7 decoder (`deps/zstd-1.5.7`) | BSD-3-Clause or GPLv2, at the user's choice; used here under BSD | `deps/zstd-1.5.7/LICENSE`, added: libchdr's archive does not carry it. Taken from `https://raw.githubusercontent.com/facebook/zstd/v1.5.7/LICENSE`, SHA-256 `7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8` |
 | dr_flac (`include/dr_libs/dr_flac.h`) | public domain (Unlicense) or MIT-0 | end of `dr_flac.h` |
