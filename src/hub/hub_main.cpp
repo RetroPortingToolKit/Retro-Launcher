@@ -15470,6 +15470,109 @@ void draw_shell_romm_settings(HubModel& hub, const Theme& th, const retcomm::hub
     ImGui::EndChild();
 }
 
+// "Install ready games" (Library → Add Files → Install): every game with a
+// matched ROM file and no install, a checkbox each, one install location, then
+// one queued Install per ticked game. The running and finished batches show
+// below with Cancel / Dismiss. No modal is raised while a batch runs.
+void draw_ready_games_modal(HubModel& hub) {
+    namespace hb = retcomm::hub;
+    if (!ImGui::IsPopupOpen("##readygames")) return;
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->GetCenter().x, vp->Size.y * 0.08f), ImGuiCond_Always, ImVec2(0.5f, 0.f));
+    ImGui::SetNextWindowSize(ImVec2(std::min(760.f, vp->Size.x * 0.94f), vp->Size.y * 0.84f));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(8, 10, 14, 250));
+    ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, IM_COL32(0, 0, 0, 150));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.f, 14.f));
+    const bool open = ImGui::BeginPopupModal("##readygames", nullptr,
+                                             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                                 ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+    if (!open) return;
+
+    auto& rg = hub.ready_games;
+    ImGui::TextUnformatted("Install ready games");
+    ImGui::TextDisabled("Games with a matched ROM and no install yet. Ticked games install one after another.");
+    ImGui::Dummy(ImVec2(0, 4));
+
+    int ticked = 0;
+    for (char c : hub.ready_selected) ticked += c ? 1 : 0;
+    if (ImGui::Button("Select all"))
+        std::fill(hub.ready_selected.begin(), hub.ready_selected.end(), 1);
+    ImGui::SameLine();
+    if (ImGui::Button("Select none"))
+        std::fill(hub.ready_selected.begin(), hub.ready_selected.end(), 0);
+    ImGui::SameLine();
+    ImGui::Text("%d of %d ticked", ticked, static_cast<int>(rg.games.size()));
+
+    const auto roots = retcomm::effective_install_roots(hub.cfg, hub.paths);
+    if (hub.ready_root_index < 0 || hub.ready_root_index >= static_cast<int>(roots.size()))
+        hub.ready_root_index = 0;
+    if (roots.size() > 1) {
+        std::vector<std::string> labels;
+        for (const auto& r : roots) labels.push_back((r.label.empty() ? r.path.filename().string() : r.label) +
+                                                     "  (" + r.path.string() + ")");
+        ImGui::SetNextItemWidth(-1.f);
+        if (ImGui::BeginCombo("##readyroot", labels[static_cast<size_t>(hub.ready_root_index)].c_str())) {
+            for (int i = 0; i < static_cast<int>(labels.size()); ++i)
+                if (ImGui::Selectable(labels[static_cast<size_t>(i)].c_str(), i == hub.ready_root_index))
+                    hub.ready_root_index = i;
+            ImGui::EndCombo();
+        }
+    } else if (!roots.empty()) {
+        ImGui::TextDisabled("Install location: %s", roots.front().path.string().c_str());
+    }
+
+    const auto batches = hub.install_batches_snapshot();
+    const float batches_h = batches.empty() ? 0.f : std::min(220.f, 70.f + 60.f * static_cast<float>(batches.size()));
+    const float list_h = ImGui::GetContentRegionAvail().y - batches_h - ImGui::GetFrameHeightWithSpacing() * 2.f;
+    ImGui::BeginChild("##readylist", ImVec2(0, std::max(80.f, list_h)), ImGuiChildFlags_Borders);
+    if (rg.games.empty()) ImGui::TextDisabled("No game is ready: scan your library, or every matched game is installed.");
+    for (size_t i = 0; i < rg.games.size(); ++i) {
+        bool on = hub.ready_selected[i] != 0;
+        const std::string label = rg.games[i].name + "  [" + platform_display_name(rg.games[i].platform) + "]##" + rg.games[i].id;
+        if (ImGui::Checkbox(label.c_str(), &on)) hub.ready_selected[i] = on ? 1 : 0;
+    }
+    if (!rg.left_out.empty()) {
+        ImGui::Dummy(ImVec2(0, 6));
+        ImGui::TextDisabled("Left out (%d):", static_cast<int>(rg.left_out.size()));
+        for (const auto& [name, why] : rg.left_out) ImGui::TextDisabled("  %s: %s", name.c_str(), why.c_str());
+    }
+    ImGui::EndChild();
+
+    if (!batches.empty()) {
+        ImGui::BeginChild("##readybatches", ImVec2(0, batches_h), ImGuiChildFlags_Borders);
+        for (const auto& b : batches) {
+            ImGui::PushID(b.id);
+            const size_t done = b.members.size() - b.count(hb::BatchState::Waiting) - b.count(hb::BatchState::Running);
+            ImGui::Text("Batch %d: %zu of %zu done", b.id, done, b.members.size());
+            ImGui::SameLine();
+            if (!b.finished()) {
+                if (ImGui::SmallButton("Cancel waiting")) hub.cancel_install_batch(b.id);
+            } else if (ImGui::SmallButton("Dismiss")) {
+                hub.dismiss_install_batch(b.id);
+            }
+            ImGui::TextWrapped("%s", b.summary().c_str());
+            ImGui::PopID();
+        }
+        ImGui::EndChild();
+    }
+
+    ImGui::BeginDisabled(ticked == 0 || roots.empty());
+    if (ImGui::Button(("Install " + std::to_string(ticked) + " game" + (ticked == 1 ? "" : "s")).c_str())) {
+        std::vector<std::string> ids;
+        for (size_t i = 0; i < rg.games.size(); ++i)
+            if (hub.ready_selected[i]) ids.push_back(rg.games[i].id);
+        hub.queue_install_batch(ids, roots[static_cast<size_t>(hub.ready_root_index)].path);
+        hub.refresh_ready_games(); // queued titles stay listed until installed; a second click adds nothing
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Close") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
 void draw_shell_add_files(HubModel& hub, const Theme& th, SDL_Window* window, const retcomm::hub::overlay::Metrics& m) {
     namespace ov = retcomm::hub::overlay;
     (void)th;
@@ -15604,6 +15707,15 @@ void draw_shell_add_files(HubModel& hub, const Theme& th, SDL_Window* window, co
         hub.pending_scan_missing_rom_id.clear();
         hub.start_job(HubJob::FullScanRoms);
     }
+    overlay_group_label("Install");
+    if (ov::setting_row(m, "ready", "Install ready games", "Choose...",
+                        "Every game with a matched ROM and no install yet. Tick the ones you want and they install one "
+                        "after another into one install location.",
+                        !file_busy)) {
+        hub.refresh_ready_games();
+        ImGui::OpenPopup("##readygames");
+    }
+    draw_ready_games_modal(hub);
     ImGui::EndChild();
     overlay_info_strip(info_h);
     ImGui::EndChild();

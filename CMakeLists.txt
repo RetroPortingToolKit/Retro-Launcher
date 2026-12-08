@@ -483,7 +483,7 @@ if(RETCOMM_HAVE_SDL3 AND RETCOMM_IMGUI_READY)
         )
     endif()
     # Picked files and title bundles into the hub's storage (content:// on Android).
-    target_sources(retro-hub PRIVATE src/hub/hub_import.cpp src/hub/hub_overlay.cpp)
+    target_sources(retro-hub PRIVATE src/hub/hub_import.cpp src/hub/hub_overlay.cpp src/hub/hub_batch.cpp)
     target_include_directories(retro-hub PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
@@ -565,6 +565,10 @@ if(RETCOMM_HAVE_SDL3 AND RETCOMM_IMGUI_READY)
         target_link_libraries(retro-hub-netplay-options-test PRIVATE retcomm_core retro_corelink
             ${RETCOMM_HUB_SDL_TARGET})
         add_test(NAME netplay_options COMMAND retro-hub-netplay-options-test)
+        # Install batches (hub_batch.hpp): membership, cancel, outcomes.
+        add_executable(retro-hub-batch-test tests/hub_batch_test.cpp src/hub/hub_batch.cpp)
+        target_include_directories(retro-hub-batch-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        add_test(NAME hub_batch COMMAND retro-hub-batch-test)
         # Settings → Build jobs (AppConfig::build_jobs, effective_build_jobs).
         add_executable(retcomm-config-build-jobs-test tests/config_build_jobs_test.cpp)
         target_link_libraries(retcomm-config-build-jobs-test PRIVATE retcomm_core)
