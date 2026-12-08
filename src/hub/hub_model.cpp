@@ -3058,6 +3058,7 @@ void HubModel::open_settings() {
     }
 
     seed_setup_platform_folders();
+    settings.system_folders = system_folders_from_config(cfg);
     settings.dirty = false;
     show_romm_settings = false;
     show_psx_settings = false;
@@ -3090,6 +3091,8 @@ void HubModel::open_setup() {
     settings.idle_build_keep_days = cfg.idle_build_keep_days;
     settings.ccache_max_gb = cfg.ccache_max_gb;
     settings.platform_folders.clear();
+    // The wizard does not show them: not edited, so a save keeps them.
+    settings.system_folders = system_folders_from_config(cfg);
     settings.dirty = false;
     apply_suggested_library_roots(/*overwrite_nonempty=*/false);
     setup_emulation_root[0] = '\0';
@@ -3268,6 +3271,13 @@ void HubModel::apply_pending_folder_pick() {
             set_status("Install folder selected");
         }
         folder_pick_install_index = -1;
+    } else if (target == FolderPickTarget::SystemFolder) {
+        // By row id: a row removed while the picker was open gets nothing.
+        if (set_system_folder_path(settings.system_folders, folder_pick_system_row, path)) {
+            settings.dirty = true;
+            set_status("Folder selected");
+        }
+        folder_pick_system_row = 0;
     }
 }
 
@@ -3845,6 +3855,13 @@ bool HubModel::save_settings(std::string* error) {
             next.platform_folders[row.platform] = std::move(folders);
         }
     }
+    // Per-system folders: only an edited list replaces config.json's.
+    if (const std::string clash = system_folders_conflict(settings.system_folders, paths.config_path);
+        !clash.empty()) {
+        if (error) *error = clash;
+        return false;
+    }
+    apply_system_folders(settings.system_folders, next, paths.config_path);
     next = normalize_config(std::move(next));
 
     if (!save_app_config(paths.config_path, next, error)) return false;
@@ -3866,6 +3883,7 @@ bool HubModel::save_settings(std::string* error) {
     settings.keep_release_zips_per_repo = cfg.keep_release_zips_per_repo;
     settings.idle_build_keep_days = cfg.idle_build_keep_days;
     settings.ccache_max_gb = cfg.ccache_max_gb;
+    settings.system_folders = system_folders_from_config(cfg);
     settings.dirty = false;
     set_status("Saved library settings");
     append_log("Wrote " + paths.config_path.string());

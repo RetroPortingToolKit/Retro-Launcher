@@ -1,6 +1,7 @@
 // Per-system game and BIOS folders (platform_rom_dirs / platform_bios_dirs):
 // the config round trip, coverage-based pruning, row origin, removing a
-// folder, and the queue rule for the removal job. Run as
+// folder, the queue rule for the removal job, and the Settings editor's model
+// (rows by stable id, edited versus not edited). Run as
 // `retcomm-library-folders-test <scratch dir>`. Every ROM and BIOS here is a
 // few bytes of text made by the test; their CRCs are the catalog's identity.
 
@@ -478,6 +479,97 @@ void test_removal_queued_behind_scan() {
           "a second different scan is still refused");
 }
 
+// ------------------------------------------------------------------ the editor
+
+void test_editor_rows() {
+    using namespace retcomm::hub;
+    const fs::path dir = fresh("editor");
+    const fs::path cfg_path = dir / "config" / "config.json";
+    AppConfig cfg = base_config();
+    cfg.platform_rom_dirs["psx"] = {dir / "a"};
+    cfg.platform_bios_dirs["psx"] = {dir / "bios"};
+
+    SystemFoldersDraft draft = system_folders_from_config(cfg);
+    check(draft.rows.size() == 2 && !draft.edited, "rows from config, not edited");
+
+    // Not edited: a save keeps config.json's lists.
+    AppConfig next = cfg;
+    next.platform_rom_dirs.clear();
+    apply_system_folders(draft, next, cfg_path);
+    check(next.platform_rom_dirs.empty(), "not edited leaves the target untouched");
+
+    // A picker answer that arrives after its row was removed changes nothing.
+    const int id = add_system_folder_row(draft, "psx", false);
+    check(remove_system_folder_row(draft, id), "row removed");
+    const auto before = draft.rows.size();
+    check(!set_system_folder_path(draft, id, (dir / "late").string()),
+          "a late picker result for a removed row is dropped");
+    check(draft.rows.size() == before, "and no row appears or changes");
+    for (const auto& r : draft.rows)
+        check(r.path != (dir / "late").string(), "no row got the late path");
+
+    // Two rows for one platform.
+    const int b = add_system_folder_row(draft, "psx", false);
+    check(set_system_folder_path(draft, b, (dir / "b").string()), "path set by id");
+    AppConfig two = cfg;
+    apply_system_folders(draft, two, cfg_path);
+    check(two.platform_rom_dirs.count("psx") && two.platform_rom_dirs.at("psx").size() == 2,
+          "two rows for one platform make a two-folder list");
+
+    // Edited to empty is not the same as not edited.
+    for (const auto& r : std::vector<SystemFolderRow>(draft.rows)) remove_system_folder_row(draft, r.id);
+    AppConfig emptied = cfg;
+    apply_system_folders(draft, emptied, cfg_path);
+    check(draft.edited && emptied.platform_rom_dirs.empty() && emptied.platform_bios_dirs.empty(),
+          "edited to empty clears the lists");
+
+    // One folder for two platforms is refused at save.
+    SystemFoldersDraft clash;
+    const int c1 = add_system_folder_row(clash, "psx", false);
+    const int c2 = add_system_folder_row(clash, "snes", false);
+    set_system_folder_path(clash, c1, (dir / "same").string());
+    set_system_folder_path(clash, c2, (dir / "same").string());
+    check(!system_folders_conflict(clash, cfg_path).empty(),
+          "one folder for two platforms is refused");
+}
+
+// The editor's flow with a folder standing in for E:\PS1: add it, scan, the
+// titles are ready; remove it, they are not.
+void test_editor_add_scan_remove() {
+    using namespace retcomm::hub;
+    const fs::path dir = fresh("editor-flow");
+    Fixture fx = make_fixture(dir);
+    const fs::path drive = dir / "E" / "SNES";
+    write_file(drive / "smw.sfc", "snes dump");
+    const fs::path cfg_path = dir / "config" / "config.json";
+
+    AppConfig cfg = base_config();
+    SystemFoldersDraft draft = system_folders_from_config(cfg);
+    const int id = add_system_folder_row(draft, "snes", false);
+    set_system_folder_path(draft, id, drive.string());
+    AppConfig saved = cfg;
+    apply_system_folders(draft, saved, cfg_path);
+    std::string err;
+    check(save_app_config(cfg_path, saved, &err), "settings saved");
+    saved = load_app_config(cfg_path);
+
+    LibraryIndex idx;
+    scan_into(idx, fx.cat, saved);
+    check(!idx.preferred_rom("smw").empty() && !idx.preferred_rom("smw-coop").empty(),
+          "after adding the folder and a scan, the titles are ready");
+
+    SystemFoldersDraft again = system_folders_from_config(saved);
+    check(again.rows.size() == 1, "the saved folder is one row");
+    remove_system_folder_row(again, again.rows.front().id);
+    AppConfig after = saved;
+    apply_system_folders(again, after, cfg_path);
+    const auto removed = removed_platform_folders(saved.platform_rom_dirs, after.platform_rom_dirs);
+    check(removed.size() == 1, "the save removes one folder");
+    drop_removed_folder_rows(idx, removed, remaining_rom_roots(after, removed));
+    check(idx.preferred_rom("smw").empty() && idx.preferred_rom("smw-coop").empty(),
+          "after removing it, the titles are no longer ready");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -498,6 +590,8 @@ int main(int argc, char** argv) {
     test_shared_dump_two_titles();
     test_bios_folder();
     test_removal_queued_behind_scan();
+    test_editor_rows();
+    test_editor_add_scan_remove();
 
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
