@@ -91,6 +91,9 @@ enum class HubJob : int {
     HardResetLibrarySettings,
     // Delete every Retro data/config root plus the app itself, then exit for good.
     UninstallEverything,
+    // Drop the index rows of per-system folders taken out of Settings
+    // (HubModel::queue_folder_removal). Serialized with the scans.
+    ApplyFolderRemoval,
 };
 
 // Title install/build/update family — mutually exclusive with library scans.
@@ -130,6 +133,7 @@ inline bool hub_job_is_queueable(HubJob j) {
     case HubJob::ScanBios:
     case HubJob::FullScanBios:
     case HubJob::PurgeMissingFiles:
+    case HubJob::ApplyFolderRemoval:
         return true;
     default:
         return false;
@@ -161,6 +165,48 @@ inline bool hub_job_is_scan(HubJob j) {
     default:
         return false;
     }
+}
+
+// What enqueue_hub_job does with a job that cannot start now: Add it to the
+// queue, or Covered (the same work is running or already waiting), or
+// Refused. `running*` describe the job holding the worker.
+enum class QueueVerdict : int { Add, Covered, Refused };
+inline QueueVerdict hub_queue_verdict(const std::deque<QueuedHubJob>& queue, bool running,
+                                      HubJob running_job, const std::string& running_title,
+                                      const std::string& running_filter, const QueuedHubJob& item) {
+    if (!hub_job_is_queueable(item.job)) return QueueVerdict::Refused;
+    // A folder removal takes every pending removal when it starts, so one
+    // waiting is enough. A running one may already have taken its list, so it
+    // never stands in for a new one. It waits beside the scans, not in their
+    // one-waiting slot: a scan queued behind it still runs, and after it.
+    if (item.job == HubJob::ApplyFolderRemoval) {
+        for (const auto& q : queue)
+            if (q.job == item.job) return QueueVerdict::Covered;
+        return QueueVerdict::Add;
+    }
+    const bool is_scan = hub_job_is_scan(item.job);
+    if (!is_scan && item.title_id.empty()) return QueueVerdict::Refused;
+    if (running && running_job == item.job) {
+        if (is_scan) {
+            if (running_filter == item.platform_filter) return QueueVerdict::Covered;
+        } else if (running_title == item.title_id) {
+            return QueueVerdict::Covered;
+        }
+    }
+    // At most one library scan/purge waiting — avoid spam-filling the queue.
+    if (is_scan) {
+        for (const auto& q : queue) {
+            if (!hub_job_is_scan(q.job)) continue;
+            if (q.job == item.job && q.platform_filter == item.platform_filter)
+                return QueueVerdict::Covered;
+            return QueueVerdict::Refused;
+        }
+    } else {
+        for (const auto& q : queue) {
+            if (q.job == item.job && q.title_id == item.title_id) return QueueVerdict::Covered;
+        }
+    }
+    return QueueVerdict::Add;
 }
 
 struct TitleRow {
@@ -684,6 +730,13 @@ struct HubModel {
     void note_recent_title(const std::string& id);
     // Pop the next queued job and start it (no-op if busy or empty).
     bool start_next_queued_job();
+    // Per-system folders taken out between `before` and `after` (a Settings
+    // save): remembered, then applied by an ApplyFolderRemoval job in the
+    // same serialized queue as the scans.
+    void queue_folder_removal(const AppConfig& before, const AppConfig& after);
+    // Guarded by mu; ApplyFolderRemoval takes both lists when it starts.
+    std::vector<PlatformFolderRef> pending_rom_folder_removals;
+    std::vector<PlatformFolderRef> pending_bios_folder_removals;
     // When the worker is idle and the queue is empty, run deferred post-build
     // cache GC out-of-process (no-op if nothing pending / auto_gc off).
     void maybe_run_deferred_cache_gc();

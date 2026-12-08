@@ -221,6 +221,11 @@ what a port's framework (n64lle) takes to run and package a title app. See
 mkdir -p ~/.config/retcomm
 cp config.example.json ~/.config/retcomm/config.json
 # edit library_root / bios_root / saves_root / platform_folders
+# or list each system's own folders anywhere on disk instead of (or beside)
+# the roots: "platform_rom_dirs": {"psx": ["E:/PS1"]},
+# "platform_bios_dirs": {"psx": ["E:/PS1/bios"]}. A relative folder is read
+# like library_root. Import and RomM downloads still need library_root
+# (games) and bios_root (BIOS).
 
 ./build/retcomm scan
 ./build/retcomm bios scan

@@ -212,26 +212,103 @@ std::vector<std::string> AppConfig::folders_for_platform(const std::string& plat
     return {platform};
 }
 
+namespace {
+
+// The platform's listed folders that exist, skipping ones already in `out`.
+void append_listed_dirs(std::vector<fs::path>& out,
+                        const std::map<std::string, std::vector<fs::path>>& listed,
+                        const std::string& platform) {
+    const auto it = listed.find(platform);
+    if (it == listed.end()) return;
+    for (const auto& p : it->second) {
+        std::error_code ec;
+        if (p.empty() || !fs::is_directory(p, ec)) continue;
+        bool dup = false;
+        for (const auto& o : out) dup = dup || same_install_root_path(o, p);
+        if (!dup) out.push_back(p);
+    }
+}
+
+} // namespace
+
 std::vector<fs::path> AppConfig::platform_roots(const std::string& platform) const {
     std::vector<fs::path> out;
-    if (library_root.empty()) return out;
-    for (const auto& folder : folders_for_platform(platform)) {
-        fs::path p = library_root / folder;
-        std::error_code ec;
-        if (fs::is_directory(p, ec)) out.push_back(p);
+    if (!library_root.empty()) {
+        for (const auto& folder : folders_for_platform(platform)) {
+            fs::path p = library_root / folder;
+            std::error_code ec;
+            if (fs::is_directory(p, ec)) out.push_back(p);
+        }
     }
+    append_listed_dirs(out, platform_rom_dirs, platform);
     return out;
 }
 
 std::vector<fs::path> AppConfig::bios_roots_for_platform(const std::string& platform) const {
     std::vector<fs::path> out;
-    if (bios_root.empty()) return out;
     std::error_code ec;
-    if (fs::is_directory(bios_root, ec)) out.push_back(bios_root);
-    for (const auto& folder : folders_for_platform(platform)) {
-        fs::path p = bios_root / folder;
-        if (fs::is_directory(p, ec)) out.push_back(p);
+    if (!bios_root.empty()) {
+        if (fs::is_directory(bios_root, ec)) out.push_back(bios_root);
+        for (const auto& folder : folders_for_platform(platform)) {
+            fs::path p = bios_root / folder;
+            if (fs::is_directory(p, ec)) out.push_back(p);
+        }
     }
+    append_listed_dirs(out, platform_bios_dirs, platform);
+    return out;
+}
+
+std::vector<PlatformFolderRef> listed_platform_folders(
+    const std::map<std::string, std::vector<fs::path>>& dirs) {
+    std::vector<PlatformFolderRef> out;
+    for (const auto& [plat, list] : dirs) {
+        for (const auto& d : list) {
+            if (!d.empty()) out.push_back({plat, d});
+        }
+    }
+    return out;
+}
+
+std::vector<PlatformFolderRef> removed_platform_folders(
+    const std::map<std::string, std::vector<fs::path>>& before,
+    const std::map<std::string, std::vector<fs::path>>& after) {
+    std::vector<PlatformFolderRef> out;
+    for (const auto& ref : listed_platform_folders(before)) {
+        bool kept = false;
+        const auto it = after.find(ref.platform);
+        if (it != after.end()) {
+            for (const auto& d : it->second) {
+                if (d.lexically_normal() == ref.root.lexically_normal() ||
+                    same_install_root_path(d, ref.root)) {
+                    kept = true;
+                    break;
+                }
+            }
+        }
+        if (!kept) out.push_back(ref);
+    }
+    return out;
+}
+
+std::vector<fs::path> configured_rom_roots(const AppConfig& cfg, const std::string& platform) {
+    std::vector<fs::path> out;
+    if (!cfg.library_root.empty()) {
+        for (const auto& folder : cfg.folders_for_platform(platform))
+            out.push_back(cfg.library_root / folder);
+    }
+    const auto it = cfg.platform_rom_dirs.find(platform);
+    if (it != cfg.platform_rom_dirs.end())
+        out.insert(out.end(), it->second.begin(), it->second.end());
+    return out;
+}
+
+std::vector<fs::path> configured_bios_roots(const AppConfig& cfg, const std::string& platform) {
+    std::vector<fs::path> out;
+    // The flat walk of bios_root covers every platform's rows under it.
+    if (!cfg.bios_root.empty()) out.push_back(cfg.bios_root);
+    const auto it = cfg.platform_bios_dirs.find(platform);
+    if (it != cfg.platform_bios_dirs.end())
+        out.insert(out.end(), it->second.begin(), it->second.end());
     return out;
 }
 
@@ -322,6 +399,64 @@ AppConfig load_app_config(const fs::path& config_path) {
                     cfg.platform_folders[it.key()] = string_array(it.value());
             }
         }
+
+        // Per-system folders: a list, or a single string as platform_folders
+        // accepts. A relative entry resolves like library_root.
+        auto platform_dirs = [&](const char* key,
+                                 std::map<std::string, std::vector<fs::path>>& dst) {
+            if (!j.contains(key) || !j.at(key).is_object()) return;
+            for (auto it = j.at(key).begin(); it != j.at(key).end(); ++it) {
+                std::vector<std::string> raw;
+                if (it.value().is_string())
+                    raw.push_back(it.value().get<std::string>());
+                else
+                    raw = string_array(it.value());
+                std::vector<fs::path> dirs;
+                for (const auto& s : raw) {
+                    if (s.empty()) continue;
+                    const fs::path p = resolve(s);
+                    bool dup = false;
+                    for (const auto& d : dirs) dup = dup || d == p;
+                    if (!dup) dirs.push_back(p);
+                }
+                if (!dirs.empty()) dst[it.key()] = std::move(dirs);
+            }
+            // One folder serves one platform: a later listing of the same
+            // folder for another platform is refused (the index keeps one
+            // platform per file).
+            std::vector<std::pair<std::string, fs::path>> taken;
+            for (auto& [plat, dirs] : dst) {
+                std::vector<fs::path> kept;
+                for (auto& d : dirs) {
+                    const std::pair<std::string, fs::path>* owner = nullptr;
+                    for (const auto& t : taken) {
+                        if (t.first != plat && (t.second.lexically_normal() == d.lexically_normal() ||
+                                                same_install_root_path(t.second, d))) {
+                            owner = &t;
+                            break;
+                        }
+                    }
+                    if (owner) {
+                        cfg.load_warnings.push_back(std::string(key) + ": " + d.string() +
+                                                    " is listed for both '" + owner->first +
+                                                    "' and '" + plat + "'; it stays with '" +
+                                                    owner->first + "' only");
+                        continue;
+                    }
+                    taken.emplace_back(plat, d);
+                    kept.push_back(std::move(d));
+                }
+                dirs = std::move(kept);
+            }
+            for (auto it = dst.begin(); it != dst.end();) {
+                if (it->second.empty())
+                    it = dst.erase(it);
+                else
+                    ++it;
+            }
+        };
+        platform_dirs("platform_rom_dirs", cfg.platform_rom_dirs);
+        platform_dirs("platform_bios_dirs", cfg.platform_bios_dirs);
 
         if (j.contains("exclude_dirs")) cfg.exclude_dirs = string_array(j.at("exclude_dirs"));
         if (j.contains("prefer_local_boxart"))
@@ -509,6 +644,21 @@ bool save_app_config(const fs::path& config_path, const AppConfig& cfg, std::str
                 {"display_name", cfg.netplay.display_name},
                 {"prefer_ice", cfg.netplay.prefer_ice}}},
               {"github_token", cfg.github_token}};
+    // Per-system folders are written only when some platform lists one, so a
+    // config that never used them keeps its old shape.
+    auto platform_dirs = [&](const char* key,
+                             const std::map<std::string, std::vector<fs::path>>& m) {
+        json o = json::object();
+        for (const auto& [plat, dirs] : m) {
+            json a = json::array();
+            for (const auto& d : dirs)
+                if (!d.empty()) a.push_back(store(d));
+            if (!a.empty()) o[plat] = std::move(a);
+        }
+        if (!o.empty()) j[key] = std::move(o);
+    };
+    platform_dirs("platform_rom_dirs", cfg.platform_rom_dirs);
+    platform_dirs("platform_bios_dirs", cfg.platform_bios_dirs);
     if (!launcher.empty()) j["paths_relative_to"] = "launcher";
 
     std::ofstream out(config_path);

@@ -69,6 +69,14 @@ struct AppConfig {
     // catalog platform slug -> one or more folder names under library_root
     // e.g. "psx" -> ["ps", "ps1"]
     std::map<std::string, std::vector<std::string>> platform_folders;
+    // Per-system folders anywhere on disk, beside library_root and bios_root:
+    // catalog platform slug -> folders. A scan walks each one as that
+    // platform's folder. Written to config.json only when non-empty.
+    std::map<std::string, std::vector<fs::path>> platform_rom_dirs;
+    std::map<std::string, std::vector<fs::path>> platform_bios_dirs;
+    // What load_app_config refused, one line each (a folder listed for two
+    // platforms). Not saved.
+    std::vector<std::string> load_warnings;
     std::vector<std::string> exclude_dirs; // basename matches, e.g. "torrents"
     std::vector<CoreTitleRef> core_titles;  // registered core titles (core_titles.hpp)
     // When true, sibling / library-folder covers may override remote boxart.
@@ -125,18 +133,43 @@ struct AppConfig {
     // Resolve folder names for a catalog platform (defaults + overrides).
     std::vector<std::string> folders_for_platform(const std::string& platform) const;
 
-    // library_root/<folder> for each folder of `platform` that exists (or all if
-    // create_missing is unused — we only return existing dirs).
+    // library_root/<folder> for each folder of `platform` that exists, then the
+    // platform's own game folders (platform_rom_dirs) that exist.
     std::vector<fs::path> platform_roots(const std::string& platform) const;
 
-    // bios_root + bios_root/<platform folders> that exist.
+    // bios_root + bios_root/<platform folders> that exist, then the platform's
+    // own BIOS folders (platform_bios_dirs) that exist.
     std::vector<fs::path> bios_roots_for_platform(const std::string& platform) const;
+
+    // Somewhere to scan: a root, or at least one per-system folder. Setup
+    // counts as done when has_rom_folders() is true.
+    bool has_rom_folders() const { return !library_root.empty() || !platform_rom_dirs.empty(); }
+    bool has_bios_folders() const { return !bios_root.empty() || !platform_bios_dirs.empty(); }
 
     // Preferred per-platform folder under saves_root (created when create=true).
     // Title quarantine lives one level deeper: <this>/<title_id>/.
     // Empty when saves_root is unset.
     fs::path saves_dir_for_platform(const std::string& platform, bool create = false) const;
 };
+
+// One configured folder and the platform it is listed for.
+struct PlatformFolderRef {
+    std::string platform;
+    fs::path root;
+};
+
+// Every (platform, folder) pair of a platform_rom_dirs / platform_bios_dirs map.
+std::vector<PlatformFolderRef> listed_platform_folders(
+    const std::map<std::string, std::vector<fs::path>>& dirs);
+// Pairs listed in `before` and no longer in `after` (a folder taken out of Settings).
+std::vector<PlatformFolderRef> removed_platform_folders(
+    const std::map<std::string, std::vector<fs::path>>& before,
+    const std::map<std::string, std::vector<fs::path>>& after);
+// Every folder a library or BIOS row of `platform` may live under in this
+// config, whether or not it exists: library_root/<folder names> and
+// platform_rom_dirs; bios_root (flat, any platform) and platform_bios_dirs.
+std::vector<fs::path> configured_rom_roots(const AppConfig& cfg, const std::string& platform);
+std::vector<fs::path> configured_bios_roots(const AppConfig& cfg, const std::string& platform);
 
 // Built-in RomM / EmulationStation-style defaults (overridable in config).
 std::map<std::string, std::vector<std::string>> default_platform_folders();

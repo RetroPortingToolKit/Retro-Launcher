@@ -19266,8 +19266,10 @@ int main(int argc, char** argv) {
     // left a stray data folder at the default location that then collided with
     // whatever the user picked a moment later. complete_setup() does this work
     // once the location is settled.
+    // A game folder of either kind (library_root or a per-system folder)
+    // means setup was done, by the wizard or by hand.
     const bool setup_pending = !retcomm::hub_setup_completed(hub.paths, hub.exe_dir) &&
-                               hub.cfg.library_root.empty();
+                               !hub.cfg.has_rom_folders();
 
     bool catalog_updated = false;
     if (!setup_pending) {
