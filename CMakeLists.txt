@@ -598,6 +598,10 @@ if(RETCOMM_HAVE_SDL3 AND RETCOMM_IMGUI_READY)
             ${CMAKE_CURRENT_BINARY_DIR}/hub_vru_test.d)
         # Title-app mode's windowless half: title.json, the data dir beside
         # the app, the ROM checks, mods.toml in the state dir.
+        add_executable(retcomm-catalog-author-test tests/catalog_author_test.cpp)
+        target_link_libraries(retcomm-catalog-author-test PRIVATE retcomm_core)
+        add_test(NAME catalog_author COMMAND retcomm-catalog-author-test
+            ${CMAKE_CURRENT_BINARY_DIR}/catalog_author_test.d)
         add_executable(retro-hub-title-test tests/hub_title_test.cpp src/hub/hub_title.cpp)
         target_include_directories(retro-hub-title-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_link_libraries(retro-hub-title-test PRIVATE retcomm_core retro_corelink)

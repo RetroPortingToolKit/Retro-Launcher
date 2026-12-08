@@ -160,6 +160,7 @@ struct Title {
     std::string homepage;
     std::string notes;         // Catalog/maintainer footnotes (not shown in hub)
     std::string author_notes;  // Author message to users (hub “Author's Notes”)
+    std::string author;        // Optional display name of the recomp/decomp author
     // Optional cover override: a Libretro Named_Boxarts name ("Clock Tower - The
     // First Fear (USA)", no .png) tried before any other name, or an https:// URL
     // to an image used as is. For titles whose names match no Libretro file.
@@ -194,6 +195,8 @@ struct Title {
     bool supports_wine_install() const;
     // Owner segment of release.github (e.g. "mstan" from "mstan/FooRecomp").
     std::string github_owner() const;
+    // Catalog `author` when set, else github_owner(). Shown as the hub's author line.
+    std::string display_author() const;
     // Homepage when set, else https://github.com/<release.github>.
     std::string github_source_url() const;
     // True when catalog advertises a usable recomp-net lobby identity.
