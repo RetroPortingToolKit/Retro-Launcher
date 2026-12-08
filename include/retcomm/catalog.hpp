@@ -160,6 +160,10 @@ struct Title {
     std::string homepage;
     std::string notes;         // Catalog/maintainer footnotes (not shown in hub)
     std::string author_notes;  // Author message to users (hub “Author's Notes”)
+    // Optional cover override: a Libretro Named_Boxarts name ("Clock Tower - The
+    // First Fear (USA)", no .png) tried before any other name, or an https:// URL
+    // to an image used as is. For titles whose names match no Libretro file.
+    std::string boxart;
     RomIdentity rom_identity;
     BiosIdentity bios_identity;
     std::vector<std::string> rom_extensions;

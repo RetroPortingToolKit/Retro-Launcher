@@ -565,6 +565,10 @@ if(RETCOMM_HAVE_SDL3 AND RETCOMM_IMGUI_READY)
         target_link_libraries(retro-hub-netplay-options-test PRIVATE retcomm_core retro_corelink
             ${RETCOMM_HUB_SDL_TARGET})
         add_test(NAME netplay_options COMMAND retro-hub-netplay-options-test)
+        # Libretro box-art hosts (hub_boxart_urls.hpp): primary, then GitHub.
+        add_executable(retro-hub-boxart-urls-test tests/hub_boxart_urls_test.cpp)
+        target_include_directories(retro-hub-boxart-urls-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        add_test(NAME hub_boxart_urls COMMAND retro-hub-boxart-urls-test)
         # Romhack bases (romhacks.hpp): what the Base picker lists, a base's save
         # dir, and a mod's standing on a base.
         add_executable(retro-hub-romhack-test tests/hub_romhack_test.cpp)

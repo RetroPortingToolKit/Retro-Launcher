@@ -12,7 +12,10 @@
 // include that links against it.
 #include "stb_image.h"
 
+#include "hub/hub_boxart_urls.hpp"
+
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <fstream>
@@ -23,6 +26,9 @@ namespace retcomm::hub {
 namespace {
 
 using json = nlohmann::json;
+
+// Set once thumbnails.libretro.com misses a cover that GitHub serves.
+std::atomic<bool> g_libretro_github_first{false};
 
 std::string lower_copy(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -165,6 +171,7 @@ std::string short_game_name(std::string name) {
 }
 
 const char* libretro_system_folder(const std::string& platform) {
+    if (platform == "nes") return "Nintendo - Nintendo Entertainment System";
     if (platform == "snes") return "Nintendo - Super Nintendo Entertainment System";
     if (platform == "n64") return "Nintendo - Nintendo 64";
     if (platform == "gba") return "Nintendo - Game Boy Advance";
@@ -191,6 +198,10 @@ std::vector<std::string> boxart_name_candidates(const Title& title, const fs::pa
             names.push_back(sh);
         }
     };
+    // The catalog's own cover name wins (an https:// URL is fetched directly).
+    if (!title.boxart.empty() && title.boxart.rfind("https://", 0) != 0) {
+        names.push_back(title.boxart);
+    }
     if (!suggested_rom.empty()) push(suggested_rom);
     for (const auto& fn : title.rom_identity.filenames) push(fn);
     if (!rom_path.empty()) push(rom_path.stem().string());
@@ -255,20 +266,46 @@ BoxartFetchResult fetch_libretro(const Paths& paths, const Title& title, const f
     AppConfig src_cfg;
     src_cfg.romm.sync_boxart = false;
     const fs::path dest = boxart_cache_dir(paths, src_cfg) / (title.id + ".png");
-    const auto names = boxart_name_candidates(title, rom_path, suggested_rom);
     std::string last_err;
-    for (const auto& name : names) {
-        const std::string file = libretro_sanitize_name(name) + ".png";
-        const std::string url = std::string("https://thumbnails.libretro.com/") +
-                                url_encode(sys) + "/Named_Boxarts/" + url_encode(file);
-        std::string err;
-        if (download_image_url(url, dest, {}, &err)) {
+    if (title.boxart.rfind("https://", 0) == 0) {
+        if (download_image_url(title.boxart, dest, {}, &last_err)) {
             r.ok = true;
             r.path = dest;
-            r.message = "Libretro: " + file;
+            r.message = "catalog boxart: " + title.boxart;
             return r;
         }
-        last_err = err.empty() ? "not found" : err;
+    }
+    const auto names = boxart_name_candidates(title, rom_path, suggested_rom);
+    for (const auto& name : names) {
+        const std::string file = libretro_sanitize_name(name) + ".png";
+        const bool github_first = g_libretro_github_first.load();
+        const auto urls = libretro_boxart_urls(sys, file, url_encode, github_first);
+        const size_t github_at = github_first ? 0 : 1;
+        for (size_t i = 0; i < urls.size(); ++i) {
+            std::string err;
+            bool got = download_image_url(urls[i], dest, {}, &err);
+            if (!got && i == github_at) {
+                // A symlinked cover: follow it once, to the file it names.
+                const auto res = http_get(urls[i], {});
+                const std::string target =
+                    res.ok() ? libretro_symlink_target(res.body) : std::string();
+                if (!target.empty() && target != file) {
+                    const auto via = libretro_boxart_urls(sys, target, url_encode, true);
+                    got = download_image_url(via[0], dest, {}, &err);
+                }
+            }
+            if (got) {
+                // The primary missed a file GitHub has: it is down or behind, so
+                // go to GitHub first for the rest of this run.
+                if (i > 0 && !github_first) g_libretro_github_first.store(true);
+                r.ok = true;
+                r.path = dest;
+                r.message = std::string("Libretro") +
+                            ((i == 0) == !github_first ? "" : " (GitHub)") + ": " + file;
+                return r;
+            }
+            last_err = err.empty() ? "not found" : err;
+        }
     }
     r.message = "Libretro miss (" + std::string(sys) + "): " + last_err;
     return r;
