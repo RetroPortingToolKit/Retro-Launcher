@@ -95,6 +95,8 @@ CURL* make_easy(const std::string& url) {
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "retcomm-launcher");
     curl_easy_setopt(curl, CURLOPT_FAILONERROR, 0L);
+    // Transfers run on worker threads; never let curl use signals for timeouts.
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     // Avoid indefinite hangs on dead peers; do not set an absolute transfer
     // timeout — large toolchain packs can take many minutes on slow links.
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);

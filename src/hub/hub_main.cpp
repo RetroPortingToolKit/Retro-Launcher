@@ -20267,6 +20267,8 @@ int main(int argc, char** argv) {
     // Self-update / hard-reset apply scripts wait on this PID. Prefer a fast
     // exit over a graceful join that can hang on prefetch/launch workers and
     // leave the apply bat stuck until timeout.
+    // A running cover fetch claims no new titles; the ones in flight finish.
+    hub.boxart_cancel.store(true);
     if (hub.request_exit.load()) {
         hub.cancel_prefetch_updates();
         if (hub.prefetch_worker.joinable()) hub.prefetch_worker.detach();

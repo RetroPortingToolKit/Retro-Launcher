@@ -529,6 +529,7 @@ struct HubModel {
     // Background release-zip prefetch (separate from job_running so Update still works).
     std::atomic<bool> prefetch_running{false};
     std::atomic<bool> prefetch_cancel{false}; // SelfUpdate / exit: stop between titles
+    std::atomic<bool> boxart_cancel{false};   // exit: cover fetch claims no new titles
     std::thread prefetch_worker;
     // Set by Install/Update/GenerateRebuild when skip_cache_gc; drained when the
     // main worker is idle and the queue is empty (out-of-process prune preferred).
