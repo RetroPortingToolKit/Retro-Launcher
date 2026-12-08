@@ -2981,6 +2981,7 @@ void HubModel::open_settings() {
     settings.keep_release_zips_per_repo = cfg.keep_release_zips_per_repo;
     settings.idle_build_keep_days = cfg.idle_build_keep_days;
     settings.ccache_max_gb = cfg.ccache_max_gb;
+    settings.build_jobs = cfg.build_jobs;
     settings.install_roots.clear();
     settings.default_install_root_index = 0;
     {
@@ -3028,6 +3029,7 @@ void HubModel::open_setup() {
     settings.keep_release_zips_per_repo = cfg.keep_release_zips_per_repo;
     settings.idle_build_keep_days = cfg.idle_build_keep_days;
     settings.ccache_max_gb = cfg.ccache_max_gb;
+    settings.build_jobs = cfg.build_jobs;
     settings.platform_folders.clear();
     settings.dirty = false;
     apply_suggested_library_roots(/*overwrite_nonempty=*/false);
@@ -3756,6 +3758,7 @@ bool HubModel::save_settings(std::string* error) {
     next.keep_release_zips_per_repo = settings.keep_release_zips_per_repo;
     next.idle_build_keep_days = settings.idle_build_keep_days;
     next.ccache_max_gb = settings.ccache_max_gb;
+    next.build_jobs = std::max(0, settings.build_jobs);
     next.install_roots.clear();
     next.default_install_root.clear();
     for (int i = 0; i < static_cast<int>(settings.install_roots.size()); ++i) {
@@ -3804,6 +3807,7 @@ bool HubModel::save_settings(std::string* error) {
     settings.keep_release_zips_per_repo = cfg.keep_release_zips_per_repo;
     settings.idle_build_keep_days = cfg.idle_build_keep_days;
     settings.ccache_max_gb = cfg.ccache_max_gb;
+    settings.build_jobs = cfg.build_jobs;
     settings.dirty = false;
     set_status("Saved library settings");
     append_log("Wrote " + paths.config_path.string());

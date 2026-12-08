@@ -6,6 +6,7 @@
 
 #include <fstream>
 #include <system_error>
+#include <thread>
 
 namespace retcomm {
 namespace {
@@ -22,6 +23,12 @@ std::vector<std::string> string_array(const json& j) {
 }
 
 } // namespace
+
+int effective_build_jobs(int configured) {
+    if (configured > 0) return configured;
+    const unsigned n = std::thread::hardware_concurrency();
+    return n >= 2 ? static_cast<int>(n / 2) : 1;
+}
 
 std::map<std::string, std::vector<std::string>> default_platform_folders() {
     // RomM / ES-DE style folder names. Catalog uses short slugs; folders may differ
@@ -111,6 +118,7 @@ AppConfig normalize_config(AppConfig cfg) {
     if (cfg.keep_release_zips_per_repo < 1) cfg.keep_release_zips_per_repo = 1;
     if (cfg.idle_build_keep_days < 0) cfg.idle_build_keep_days = 0;
     if (cfg.ccache_max_gb < 0) cfg.ccache_max_gb = 0;
+    if (cfg.build_jobs < 0) cfg.build_jobs = 0;
     // 0 stays 0 (= follow the display); anything else is a real scale factor.
     if (cfg.ui_scale != 0.f) {
         if (cfg.ui_scale < 0.5f) cfg.ui_scale = 0.5f;
@@ -356,6 +364,7 @@ AppConfig load_app_config(const fs::path& config_path) {
         if (j.contains("idle_build_keep_days"))
             cfg.idle_build_keep_days = j.value("idle_build_keep_days", 14);
         if (j.contains("ccache_max_gb")) cfg.ccache_max_gb = j.value("ccache_max_gb", 5);
+        if (j.contains("build_jobs")) cfg.build_jobs = j.value("build_jobs", 0);
         if (j.contains("ui_scale")) cfg.ui_scale = j.value("ui_scale", 0.f);
 
         if (j.contains("default_install_root") && j.at("default_install_root").is_string())
@@ -495,6 +504,7 @@ bool save_app_config(const fs::path& config_path, const AppConfig& cfg, std::str
               {"keep_release_zips_per_repo", cfg.keep_release_zips_per_repo},
               {"idle_build_keep_days", cfg.idle_build_keep_days},
               {"ccache_max_gb", cfg.ccache_max_gb},
+              {"build_jobs", cfg.build_jobs},
               {"ui_scale", cfg.ui_scale},
               {"catalog",
                {{"url", cfg.catalog.url},

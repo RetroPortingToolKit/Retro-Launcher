@@ -289,6 +289,7 @@ struct SettingsDraft {
     int keep_release_zips_per_repo = 1;
     int idle_build_keep_days = 14;
     int ccache_max_gb = 5;
+    int build_jobs = 0; // 0 = automatic
     float ui_scale = 0.f; // 0 = follow the display; applied live, Save persists
     std::vector<PlatformFolderEdit> platform_folders;
     std::vector<InstallRootEdit> install_roots;
