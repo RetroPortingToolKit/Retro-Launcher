@@ -26,7 +26,34 @@ struct LibraryFile {
     std::string sha256;
     std::string title_id;   // empty if unmatched
     std::string matched_by; // crc32 | md5 | sha1 | sha256 | …
+    // .chd only: the digests above are of track 1 as decoded; these are its
+    // length (what sizes[] is compared with) and the disc's track count.
+    std::uint64_t decoded_size = 0;
+    int track_count = 0;
 };
+
+// What a scan learnt about a .chd: track 1 decoded and hashed (CHD identity
+// contract, docs/CATALOG.md).
+struct PsxChdFacts {
+    int track_count = 0;
+    std::uint64_t track1_bytes = 0;
+    std::string crc32, md5, sha1, sha256;
+};
+
+PsxChdFacts psx_chd_facts(const LibraryFile& f);
+PsxChdFacts psx_chd_facts(const RomFile& f);
+
+// Rollout rule: CHD stands in only for a single-disc, single-track psx title
+// (no discs[], track_counts exactly [1]). False sets *why.
+bool psx_chd_title_eligible(const Title& title, std::string* why = nullptr);
+
+// The only way a .chd gets a title: platform psx, the rollout rule, one track,
+// track 1's decoded length in sizes[], and a track 1 digest in rom_identity.
+// Used by the scan match, the secondary attach, the rematch and (refusing) the
+// direct bind. False sets *why to the rule that refused it.
+bool verify_psx_chd(const PsxChdFacts& facts, const Title& title, std::string* why = nullptr);
+
+bool is_chd_path(const fs::path& path);
 
 // Preferred launch binding for a catalog title.
 struct LibraryTitleBind {

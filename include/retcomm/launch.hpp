@@ -24,6 +24,12 @@ fs::path read_psxrecomp_settings_disc(const fs::path& settings_path);
 bool set_psxrecomp_settings_disc(const fs::path& settings_path, const fs::path& disc,
                                  int disc_index, std::string* error = nullptr);
 
+// The disc path Play hands the game for a bound ROM: a .cue (a .bin/.img's
+// companion sheet), a .car, or for psx a .chd. Empty when a disc title's bound
+// file is none of these (a naked .bin with no sheet, an .iso). Non-disc titles
+// get `media` back unchanged.
+fs::path launch_media_path(const Title& title, const fs::path& media);
+
 namespace fs = std::filesystem;
 
 // How Retro boots a title. Default opens the game's dedicated recomp-ui

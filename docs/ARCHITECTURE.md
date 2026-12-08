@@ -94,8 +94,18 @@ outside its own folder.
    `scan --full` / hub Full Rescan ignores the cache and rebuilds the index.
 4. Join: file hash ∈ title identity → **ready** / **installable**. Prefer `.cue`
    / cart dumps for launch staging. Hashed `.bin` dumps promote a companion
-   `.cue` (same stem or `FILE` reference). `.iso`/`.chd` are rejected for PSX
-   (cannot reliably expand to multi-track Redump).
+   `.cue` (same stem or `FILE` reference). `.iso` is rejected for PSX (cannot
+   reliably expand to multi-track Redump). A PSX `.chd` is accepted for a
+   single-disc, single-track title only, under the CHD identity contract in
+   [CATALOG.md](CATALOG.md#chd-discs-psx): the scan decodes track 1
+   (`src/library/chd_reader.cpp`, vendored libchdr) and `verify_psx_chd` is the
+   only way the file gets a title. A `.cue` of the same title is preferred.
+   Play passes the `.chd` to the game. A build from a `.chd` does not link
+   library tracks into the work tree: it moves the disc folder aside, lets
+   generate write into a new one, and puts the old one back after generate
+   (`ChdDiscAttempt`, `src/build/disc_stage.cpp`). One build per install folder
+   at a time (`.retcomm-build.lock`); a killed attempt is recovered from its
+   record (`.retcomm-chd-attempt.json`) at the next build.
 5. Persist matches to the library index; `launch` reads preferred ROM path
    without rescanning (disc titles prefer companion `.cue`).
 6. Surface matches in `scan` / `library` / (later) hub UI.

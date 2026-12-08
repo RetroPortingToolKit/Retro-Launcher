@@ -26,6 +26,9 @@ struct RomFile {
     std::uint64_t size = 0;
     std::int64_t mtime_sec = 0;
     bool from_cache = false;
+    // .chd only: digests above are of track 1 as decoded (verify_psx_chd).
+    std::uint64_t decoded_size = 0;
+    int track_count = 0;
 };
 
 struct TitleMatch {
