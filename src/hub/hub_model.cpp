@@ -24,11 +24,13 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstring>
 #include <fstream>
 #include <new>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -848,6 +850,10 @@ void HubModel::refresh_rows(bool check_updates, bool force_github_tags) {
     }
 }
 
+// Parallel cover downloads: enough to hide per-request latency, few enough to
+// stay polite to the Libretro and GitHub hosts.
+constexpr size_t kBoxartFetchWorkers = 8;
+
 void HubModel::fetch_boxart_for_catalog(bool force) {
     const char* src = active_boxart_source(cfg);
     set_status(std::string(force ? "Resyncing boxart (" : "Fetching boxart (") + src + ")…");
@@ -859,33 +865,49 @@ void HubModel::fetch_boxart_for_catalog(bool force) {
         clear_boxart_cache(paths, cfg);
         append_log(std::string("Boxart: cleared cache ") + boxart_cache_dir(paths, cfg).string());
     }
-    size_t fetched = 0, skipped = 0, failed = 0;
+    // Covers are independent downloads (one cache file per title id), so a few
+    // run at once; each one shows on its card as soon as it lands.
+    http_global_init();
+    std::atomic<size_t> fetched{0}, skipped{0}, failed{0}, next{0}, done{0};
     const size_t total = catalog.titles.size();
-    size_t i = 0;
-    for (const auto& t : catalog.titles) {
-        ++i;
-        const fs::path rom = library.preferred_rom(t.id);
-        const std::string suggested =
-            t.rom_identity.filenames.empty() ? "" : t.rom_identity.filenames.front();
-        {
-            std::ostringstream st;
-            st << "Boxart (" << src << "): " << i << "/" << total << " — " << t.name;
-            set_status(st.str());
-        }
-        auto fr = ensure_remote_boxart(paths, cfg, t, rom, suggested, force);
-        if (fr.ok) {
-            if (fr.source == "local" || fr.source == "cache" || fr.message == "already present")
-                ++skipped;
-            else {
-                ++fetched;
-                append_log("Boxart [" + fr.source + "] " + t.id + ": " + fr.message);
+    auto worker = [&] {
+        for (size_t idx = next++; idx < total; idx = next++) {
+            const auto& t = catalog.titles[idx];
+            const fs::path rom = library.preferred_rom(t.id);
+            const std::string suggested =
+                t.rom_identity.filenames.empty() ? "" : t.rom_identity.filenames.front();
+            auto fr = ensure_remote_boxart(paths, cfg, t, rom, suggested, force);
+            const size_t n = ++done;
+            {
+                std::ostringstream st;
+                st << "Boxart (" << src << "): " << n << "/" << total << " — " << t.name;
+                set_status(st.str());
             }
-        } else {
-            ++failed;
-            if (should_log_progress(i, total, 5) || failed <= 8)
-                append_log("Boxart miss " + t.id + ": " + fr.message);
+            if (fr.ok) {
+                if (fr.source == "local" || fr.source == "cache" ||
+                    fr.message == "already present")
+                    ++skipped;
+                else {
+                    ++fetched;
+                    append_log("Boxart [" + fr.source + "] " + t.id + ": " + fr.message);
+                }
+                if (!fr.path.empty()) {
+                    std::lock_guard<std::mutex> lock(mu);
+                    for (auto& row : rows)
+                        if (row.id == t.id) row.boxart_path = fr.path.string();
+                }
+            } else {
+                const size_t f = ++failed;
+                if (should_log_progress(n, total, 5) || f <= 8)
+                    append_log("Boxart miss " + t.id + ": " + fr.message);
+            }
         }
-    }
+    };
+    const size_t workers = std::min<size_t>(kBoxartFetchWorkers, total);
+    std::vector<std::thread> pool;
+    for (size_t w = 1; w < workers; ++w) pool.emplace_back(worker);
+    worker();
+    for (auto& th : pool) th.join();
     std::ostringstream oss;
     oss << "Boxart: fetched " << fetched << ", already had " << skipped << ", missed " << failed
         << " (" << src << ")";
