@@ -15,7 +15,7 @@ int main(int argc, char** argv) {
     if (argc < 2) return 2;
     const fs::path root = argv[1];
     fs::create_directories(root);
-    for (const char* stem : {"OpenBIOS", "SCPH1001", "SCPH5552"}) {
+    for (const char* stem : {"OpenBIOS", "SCPH1001", "SCPH5552", "SCPH5500"}) {
         const fs::path src = root / stem;
         put(src / "generated" / "fixture_dispatch.c");
         put(src / "psxrecomp/generated" / (std::string(stem) + "_dispatch.c"));
@@ -41,6 +41,9 @@ int main(int argc, char** argv) {
     put(embedded / "psxrecomp/bios/SCPH5552.toml", "[recompiler]\nseeds = 'recompiler/seeds/phase2_ghidra_seeds_SCPH5552.json'\n");
     put(embedded / "psxrecomp/recompiler/seeds/phase2_ghidra_seeds_SCPH5552.json", "[]\n");
     put(embedded / "psxrecomp/bios/SCPH5552.BIN", "private fixture must not be harvested\n");
+    put(embedded / "psxrecomp/bios/SCPH5500.toml", "[recompiler]\nseeds = 'recompiler/seeds/phase2_ghidra_seeds_SCPH5500.json'\n");
+    put(embedded / "psxrecomp/recompiler/seeds/phase2_ghidra_seeds_SCPH5500.json", "[]\n");
+    put(embedded / "psxrecomp/bios/SCPH5500.BIN", "private fixture must not be harvested\n");
     Paths paths;
     paths.config_dir = root / "config";
     paths.data_dir = root / "data";
@@ -57,6 +60,9 @@ int main(int argc, char** argv) {
     check(files_content_equal(embedded / "psxrecomp/bios/SCPH5552.toml", sdk.root / "bios/SCPH5552.toml"), "SCPH5552 profile retained exactly");
     check(files_content_equal(embedded / "psxrecomp/recompiler/seeds/phase2_ghidra_seeds_SCPH5552.json", sdk.root / "recompiler/seeds/phase2_ghidra_seeds_SCPH5552.json"), "SCPH5552 seeds retained exactly");
     check(!fs::exists(sdk.root / "bios/SCPH5552.BIN"), "owned BIOS excluded from shared SDK harvest");
+    check(files_content_equal(embedded / "psxrecomp/bios/SCPH5500.toml", sdk.root / "bios/SCPH5500.toml"), "SCPH5500 profile retained exactly");
+    check(files_content_equal(embedded / "psxrecomp/recompiler/seeds/phase2_ghidra_seeds_SCPH5500.json", sdk.root / "recompiler/seeds/phase2_ghidra_seeds_SCPH5500.json"), "SCPH5500 seeds retained exactly");
+    check(!fs::exists(sdk.root / "bios/SCPH5500.BIN"), "owned SCPH5500 BIOS excluded from shared SDK harvest");
     for (int i = 2; i < argc; ++i) {
         check(psx_generated_ready(argv[i]), "owned package output is ready");
         check(bios_generated_present(fs::path(argv[i]) / "psxrecomp"), "owned package BIOS is present");
