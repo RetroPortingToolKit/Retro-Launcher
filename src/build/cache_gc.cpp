@@ -482,7 +482,11 @@ CacheGcResult run_cache_gc(const Paths& paths, const AppConfig& cfg) {
             // Env alone is enough for future runs; try `ccache -M` when on PATH.
             const std::string max = std::to_string(cfg.ccache_max_gb) + "G";
 #if defined(_WIN32)
-            const std::string cmd = "ccache.exe -M " + max;
+            // Name the launcher's own cache: without CCACHE_DIR, ccache -M
+            // rewrites the size limit of whatever cache the user's
+            // environment points at (often one shared with other tools).
+            const std::string cmd = "set \"CCACHE_DIR=" + shared_ccache_dir(paths).string() +
+                                    "\" && ccache.exe -M " + max + " >NUL 2>&1";
 #else
             const std::string cmd = "CCACHE_DIR=\"" + shared_ccache_dir(paths).string() +
                                     "\" ccache -M " + max + " >/dev/null 2>&1";
