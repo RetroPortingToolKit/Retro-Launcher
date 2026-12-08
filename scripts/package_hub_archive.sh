@@ -112,13 +112,14 @@ add "${PREFIX}/lib/${SDL_SONAME}" "${SDL_SONAME}" 0755
 
 # Licences: this project, SDL3 (shipped beside it), and what is linked
 # statically into retro-hub (Dear ImGui with imgui_freetype, miniz, stb,
-# nlohmann/json, Retro-Runtime's corelink). The Lato fonts' OFL notice is
+# nlohmann/json, libchdr, Retro-Runtime's corelink). The Lato fonts' OFL notice is
 # fonts/NOTICE.md.
 add "${ROOT}/LICENSE" LICENSE
 add "${SDL3_PREFIX}/share/licenses/SDL3/LICENSE.txt" licenses/SDL3.txt
 IMGUI_DIR="$(sed -n 's/^RETCOMM_IMGUI_DIR:[A-Z]*=//p' "${BUILD}/CMakeCache.txt")"
 add "${IMGUI_DIR}/LICENSE.txt" licenses/dear-imgui.txt
 add "${ROOT}/third_party/miniz/LICENSE" licenses/miniz.txt
+add "${ROOT}/third_party/libchdr/LICENSE.txt" licenses/libchdr.txt
 sed -n '/^This software is available under 2 licenses/,$p' "${ROOT}/third_party/stb/stb_image.h" \
   > "${STAGE}/stb.txt"
 [[ -s "${STAGE}/stb.txt" ]] || die "stb licence text not found in stb_image.h"

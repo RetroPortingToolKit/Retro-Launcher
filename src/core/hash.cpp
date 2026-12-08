@@ -470,4 +470,52 @@ std::string hmac_sha256_hex(const std::string& key, const std::string& msg) {
     return hex_bytes(oh, sizeof(oh));
 }
 
+// Table-driven CRC32 (same polynomial and result as crc32_update): a decoded
+// disc track is hundreds of MB, and the bitwise loop dominated the pass.
+struct MultiDigest::State {
+    uint32_t crc_table[256]{};
+    uint32_t crc = 0xFFFFFFFFu;
+    Md5Ctx md5;
+    Sha1Ctx sha1;
+    Sha256Ctx sha256;
+};
+
+MultiDigest::MultiDigest() : state_(new State) {
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (int b = 0; b < 8; ++b) c = (c & 1u) ? (c >> 1) ^ 0xEDB88320u : (c >> 1);
+        state_->crc_table[i] = c;
+    }
+    md5_init(state_->md5);
+    sha1_init(state_->sha1);
+    sha256_init(state_->sha256);
+}
+
+MultiDigest::~MultiDigest() = default;
+
+void MultiDigest::update(const void* data, std::size_t len) {
+    if (!len) return;
+    const auto* p = static_cast<const uint8_t*>(data);
+    uint32_t crc = state_->crc;
+    for (std::size_t i = 0; i < len; ++i) crc = state_->crc_table[(crc ^ p[i]) & 0xFFu] ^ (crc >> 8);
+    state_->crc = crc;
+    md5_update(state_->md5, p, len);
+    sha1_update(state_->sha1, p, len);
+    sha256_update(state_->sha256, p, len);
+}
+
+void MultiDigest::finish(std::string& crc32, std::string& md5, std::string& sha1,
+                         std::string& sha256) {
+    crc32 = crc32_hex(~state_->crc);
+    uint8_t d5[16];
+    md5_final(state_->md5, d5);
+    md5 = hex_bytes(d5, sizeof(d5));
+    uint8_t d1[20];
+    sha1_final(state_->sha1, d1);
+    sha1 = hex_bytes(d1, sizeof(d1));
+    uint8_t d256[32];
+    sha256_final(state_->sha256, d256);
+    sha256 = hex_bytes(d256, sizeof(d256));
+}
+
 } // namespace retcomm

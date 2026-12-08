@@ -59,6 +59,7 @@ set(RETCOMM_CORE_SOURCES
     src/catalog/catalog_sync.cpp
     src/romscan/romscan.cpp
     src/library/library_index.cpp
+    src/library/chd_reader.cpp
     src/bios/bios_index.cpp
     src/install/http.cpp
     src/install/install.cpp
@@ -111,6 +112,26 @@ target_compile_definitions(retcomm_miniz PUBLIC
 )
 set_target_properties(retcomm_miniz PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+# --- libchdr (vendored) -----------------------------------------------------
+# CHD disc images (third_party/libchdr/README.md): the commit psxrecomp builds,
+# so the launcher and the generator decode a disc alike. One translation unit
+# (src/library/chdr_unity.c) with libchdr's miniz renamed to chdr_* names, so
+# the link holds one miniz under mz_* names: retcomm_miniz. Options as
+# psxrecomp sets them (runtime/chd_dependency.cmake): raw sectors, subcode,
+# block CRC checked.
+add_library(retcomm_chdr STATIC src/library/chdr_unity.c)
+target_include_directories(retcomm_chdr PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libchdr/include)
+target_compile_definitions(retcomm_chdr PRIVATE
+    WANT_RAW_DATA_SECTOR=1
+    WANT_SUBCODE=1
+    VERIFY_BLOCK_CRC=1
+    $<$<C_COMPILER_ID:MSVC>:_CRT_SECURE_NO_WARNINGS>
+)
+# Third-party code, built as published: its warnings are not ours to fix.
+target_compile_options(retcomm_chdr PRIVATE $<IF:$<C_COMPILER_ID:MSVC>,/w,-w>)
+set_target_properties(retcomm_chdr PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 add_library(retcomm_core STATIC ${RETCOMM_CORE_SOURCES})
 target_include_directories(retcomm_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -129,6 +150,7 @@ target_compile_definitions(retcomm_core PUBLIC
 # retro_corelink: runtime_update.cpp probes runners and checks the link major.
 target_link_libraries(retcomm_core PUBLIC CURL::libcurl retcomm_miniz retro_core_support
                       retro_corelink)
+target_link_libraries(retcomm_core PRIVATE retcomm_chdr)
 if(NOT WIN32)
     # netplay_module.cpp opens the module it verifies (dlopen).
     target_link_libraries(retcomm_core PUBLIC ${CMAKE_DL_LIBS})
@@ -608,6 +630,12 @@ if(RETCOMM_HAVE_SDL3 AND RETCOMM_IMGUI_READY)
         add_executable(retcomm-netplay-nat-test tests/netplay_nat_test.cpp)
         target_link_libraries(retcomm-netplay-nat-test PRIVATE retcomm_core)
         add_test(NAME netplay_nat COMMAND retcomm-netplay-nat-test)
+        # The CHD reader against generated fixtures (tests/fixtures/chd). It
+        # also reads a zip, so libchdr's miniz and the launcher's share a link.
+        add_executable(retcomm-chd-reader-test tests/chd_reader_test.cpp)
+        target_link_libraries(retcomm-chd-reader-test PRIVATE retcomm_core)
+        add_test(NAME chd_reader COMMAND retcomm-chd-reader-test
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/chd)
         # The Update page's windowless half: file:// manifests, tar.gz
         # archives, and a real install of the hub just built.
         if(NOT WIN32)
