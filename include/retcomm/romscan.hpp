@@ -29,6 +29,9 @@ struct RomFile {
     // How the scan reached the file: kOriginConfigured (library_root or a
     // per-system folder) or kOriginExplicit (a root given on the command line).
     std::string origin;
+    // .chd only: digests above are of track 1 as decoded (verify_psx_chd).
+    std::uint64_t decoded_size = 0;
+    int track_count = 0;
 };
 
 inline constexpr const char* kOriginConfigured = "configured";

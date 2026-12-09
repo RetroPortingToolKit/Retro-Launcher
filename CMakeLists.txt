@@ -658,6 +658,12 @@ if(RETCOMM_HAVE_SDL3 AND RETCOMM_IMGUI_READY)
         target_link_libraries(retcomm-chd-reader-test PRIVATE retcomm_core)
         add_test(NAME chd_reader COMMAND retcomm-chd-reader-test
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/chd)
+        # A .chd as a PS1 disc: scan, bind, launch media, and the build's
+        # lock, disc attempt and recovery, on the same fixtures.
+        add_executable(retcomm-chd-psx-disc-test tests/chd_psx_disc_test.cpp)
+        target_link_libraries(retcomm-chd-psx-disc-test PRIVATE retcomm_core)
+        add_test(NAME chd_psx_disc COMMAND retcomm-chd-psx-disc-test
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/chd)
         # The Update page's windowless half: file:// manifests, tar.gz
         # archives, and a real install of the hub just built.
         if(NOT WIN32)

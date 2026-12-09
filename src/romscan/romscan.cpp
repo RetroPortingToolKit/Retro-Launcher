@@ -1,4 +1,5 @@
 #include "retcomm/romscan.hpp"
+#include "retcomm/chd_reader.hpp"
 #include "retcomm/hash.hpp"
 #include "retcomm/library_index.hpp"
 
@@ -60,6 +61,9 @@ std::unordered_map<std::string, PlatformNeed> needs_by_platform(const Catalog& c
             if (le == ".iso") continue; // never hash optical ISO images
             n.extensions.insert(le);
         }
+        // A psx disc may also be a .chd (CHD identity contract, docs/CATALOG.md):
+        // a separate pass decodes track 1 for the titles that allow it.
+        if (t.platform == "psx") n.extensions.insert(".chd");
         if (!t.rom_identity.crc32.empty()) n.need_crc = true;
         if (!t.rom_identity.md5.empty()) n.need_md5 = true;
         if (!t.rom_identity.sha1.empty()) n.need_sha1 = true;
@@ -217,41 +221,9 @@ std::string join_folders(const std::vector<std::string>& folders) {
     return s;
 }
 
-void walk_platform_root(const fs::path& root, const std::string& platform,
-                        const PlatformNeed& need, const AppConfig& config,
-                        const ScanOptions& opts, ScanResult& result) {
-    std::error_code ec;
-    if (!fs::exists(root, ec)) {
-        result.errors.push_back("rom dir missing: " + root.string());
-        return;
-    }
-
-    result.scanned_roots.push_back(root);
-
-    std::vector<fs::path> candidates;
-    auto it = fs::recursive_directory_iterator(
-        root, fs::directory_options::skip_permission_denied, ec);
-    for (; !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        if (ec) break;
-        if (it->is_directory(ec)) {
-            if (name_excluded(it->path(), config.exclude_dirs)) it.disable_recursion_pending();
-            continue;
-        }
-        if (!it->is_regular_file(ec)) continue;
-        const auto& path = it->path();
-        const std::string ext = lower_ext(path);
-        // Never index or hash optical .iso images (use .cue+.bin for disc titles).
-        if (ext == ".iso") continue;
-        if (need.extensions.find(ext) == need.extensions.end()) continue;
-        candidates.push_back(path);
-        emit(opts, {"walk", platform, path, candidates.size(), 0});
-    }
-    if (ec) {
-        result.errors.push_back("scan error under " + root.string() + ": " + ec.message());
-    }
-    // Rows under this folder are pruned only when the walk saw all of it.
-    result.coverage.push_back({root, platform, !ec});
-
+// Plain dumps: the raw file is hashed (size gate, index cache, early out).
+void hash_candidates(const std::vector<fs::path>& candidates, const std::string& platform,
+                     const PlatformNeed& need, const ScanOptions& opts, ScanResult& result) {
     const bool want_crc = opts.compute_crc_when_needed && need.need_crc;
     const bool want_md5 = opts.compute_md5_when_needed && need.need_md5;
     const bool want_sha1 = opts.compute_sha1_when_needed && need.need_sha1;
@@ -381,6 +353,194 @@ void walk_platform_root(const fs::path& root, const std::string& platform,
     }
 }
 
+// A plain dump scanned so far that a title would bind: a digest hit that also
+// passes the cue policy. A digest hit alone (a .bin with no cue) does not stop
+// the CHD decode.
+bool title_bound_by_plain_dump(const Title& t, const std::string& platform,
+                               const ScanResult& result) {
+    const RomIdentity& id = t.rom_identity;
+    for (const auto& rf : result.files) {
+        if (rf.platform != platform || is_chd_path(rf.path)) continue;
+        const bool hit = (!rf.crc32.empty() && list_has(id.crc32, rf.crc32)) ||
+                         (!rf.md5.empty() && list_has(id.md5, rf.md5)) ||
+                         (!rf.sha1.empty() && list_has(id.sha1, rf.sha1)) ||
+                         (!rf.sha256.empty() && list_has(id.sha256, rf.sha256));
+        if (hit && rom_identity_toc_ok(id, rf.path)) return true;
+    }
+    return false;
+}
+
+void fill_file_meta(RomFile& rf, const fs::path& path) {
+    std::error_code ec;
+    rf.size = fs::file_size(path, ec);
+    if (ec) rf.size = 0;
+    rf.mtime_sec = file_mtime_sec(path);
+}
+
+// .chd discs: the digests are of track 1 as decoded, never of the file. A .chd
+// is read only for a psx title that lists track 1's decoded length in sizes[]
+// and passes the rollout rule (psx_chd_title_eligible); it is decoded only when
+// such a title is still unmatched. The binding itself is verify_psx_chd's.
+void scan_chd_candidates(const std::vector<fs::path>& chds, const std::string& platform,
+                         const PlatformNeed& need, const ScanOptions& opts,
+                         ScanResult& result) {
+    for (size_t i = 0; i < chds.size(); ++i) {
+        const fs::path& path = chds[i];
+        RomFile rf;
+        rf.path = path;
+        rf.platform = platform;
+        rf.ext = ".chd";
+        fill_file_meta(rf, path);
+
+        // Cache: the same path, size and mtime, with the decoded facts stored.
+        if (!opts.full_rescan && opts.index) {
+            std::error_code cec;
+            const fs::path canon = fs::weakly_canonical(path, cec);
+            const std::string key = (cec ? path : canon).string();
+            const LibraryFile* cached = opts.index->find_path(key);
+            if (cached && opts.index->is_fresh(*cached, rf.size, rf.mtime_sec) &&
+                cached->decoded_size > 0 && cached->track_count > 0) {
+                rf.crc32 = cached->crc32;
+                rf.md5 = cached->md5;
+                rf.sha1 = cached->sha1;
+                rf.sha256 = cached->sha256;
+                rf.decoded_size = cached->decoded_size;
+                rf.track_count = cached->track_count;
+                rf.from_cache = true;
+                ++result.cache_hits;
+                emit(opts, {"cache", platform, path, result.cache_hits, 0});
+                result.files.push_back(std::move(rf));
+                continue;
+            }
+        }
+
+        auto skip = [&] {
+            ++result.skipped_hash;
+            result.files.push_back(std::move(rf));
+        };
+
+        ChdInfo info;
+        ChdResult r = read_chd_info(path, info);
+        if (r.ok()) r = check_psx_chd_track1(info);
+        if (!r.ok()) {
+            result.errors.push_back("CHD refused: " + path.string() + ": " +
+                                    chd_error_name(r.error) + ": " + r.reason);
+            skip();
+            continue;
+        }
+
+        // Titles that list track 1's decoded length. None: not a catalog disc,
+        // nothing to say. Some, but none may use a CHD: say which rule.
+        const std::uint64_t bytes = chd_track1_bytes(info);
+        std::vector<const Title*> eligible;
+        std::string why;
+        bool sized = false;
+        for (const Title* t : need.identity_titles) {
+            const auto& sizes = t->rom_identity.sizes;
+            if (std::find(sizes.begin(), sizes.end(), bytes) == sizes.end()) continue;
+            sized = true;
+            std::string w;
+            if (!psx_chd_title_eligible(*t, &w)) {
+                if (why.empty()) why = w;
+                continue;
+            }
+            if (info.tracks.size() != 1) {
+                if (why.empty())
+                    why = "the CHD has " + std::to_string(info.tracks.size()) + " tracks, " +
+                          t->id + " has 1";
+                continue;
+            }
+            eligible.push_back(t);
+        }
+        if (!sized) {
+            skip();
+            continue;
+        }
+        if (eligible.empty()) {
+            result.errors.push_back("CHD not used: " + path.string() + ": " + why);
+            skip();
+            continue;
+        }
+        if (!opts.full_rescan) {
+            bool all_matched = true;
+            for (const Title* t : eligible) {
+                if (!title_bound_by_plain_dump(*t, platform, result)) {
+                    all_matched = false;
+                    break;
+                }
+            }
+            if (all_matched) {
+                skip();
+                continue;
+            }
+        }
+
+        emit(opts, {"hash", platform, path, i + 1, chds.size()});
+        ChdTrack1Digests d;
+        r = hash_chd_track1(path, d);
+        if (!r.ok()) {
+            result.errors.push_back("CHD refused: " + path.string() + ": " +
+                                    chd_error_name(r.error) + ": " + r.reason);
+            skip();
+            continue;
+        }
+        rf.crc32 = d.crc32;
+        rf.md5 = d.md5;
+        rf.sha1 = d.sha1;
+        rf.sha256 = d.sha256;
+        rf.decoded_size = d.bytes;
+        rf.track_count = static_cast<int>(info.tracks.size());
+        ++result.hashed_files;
+        result.files.push_back(std::move(rf));
+    }
+}
+
+void walk_platform_root(const fs::path& root, const std::string& platform,
+                        const PlatformNeed& need, const AppConfig& config,
+                        const ScanOptions& opts, ScanResult& result) {
+    std::error_code ec;
+    if (!fs::exists(root, ec)) {
+        result.errors.push_back("rom dir missing: " + root.string());
+        return;
+    }
+
+    result.scanned_roots.push_back(root);
+
+    std::vector<fs::path> candidates;
+    std::vector<fs::path> chd_candidates;
+    auto it = fs::recursive_directory_iterator(
+        root, fs::directory_options::skip_permission_denied, ec);
+    for (; !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (ec) break;
+        if (it->is_directory(ec)) {
+            if (name_excluded(it->path(), config.exclude_dirs)) it.disable_recursion_pending();
+            continue;
+        }
+        if (!it->is_regular_file(ec)) continue;
+        const auto& path = it->path();
+        const std::string ext = lower_ext(path);
+        // Never index or hash optical .iso images (use .cue+.bin for disc titles).
+        if (ext == ".iso") continue;
+        if (need.extensions.find(ext) == need.extensions.end()) continue;
+        if (ext == ".chd") {
+            chd_candidates.push_back(path);
+        } else {
+            candidates.push_back(path);
+        }
+        emit(opts, {"walk", platform, path, candidates.size() + chd_candidates.size(), 0});
+    }
+    if (ec) {
+        result.errors.push_back("scan error under " + root.string() + ": " + ec.message());
+    }
+    // Rows under this folder are pruned only when the walk saw all of it.
+    result.coverage.push_back({root, platform, !ec});
+
+    hash_candidates(candidates, platform, need, opts, result);
+    // After the plain dumps, so a title a .cue/.bin already identifies needs no
+    // CHD decode.
+    scan_chd_candidates(chd_candidates, platform, need, opts, result);
+}
+
 void match_titles(const Catalog& catalog, ScanResult& result) {
     for (const auto& t : catalog.titles) {
         if (!t.has_rom_identity()) continue;
@@ -408,7 +568,11 @@ void match_titles(const Catalog& catalog, ScanResult& result) {
                 by = "sha256";
             }
             if (!hit) continue;
-            if (!rom_identity_toc_ok(t.rom_identity, rf.path)) continue;
+            // A .chd is judged by its decoded track 1 (verify_psx_chd), never by
+            // the cue policy.
+            if (is_chd_path(rf.path) ? !verify_psx_chd(psx_chd_facts(rf), t)
+                                     : !rom_identity_toc_ok(t.rom_identity, rf.path))
+                continue;
             m.all_paths.push_back(rf.path);
             if (m.matched_by.empty()) m.matched_by = by;
         }

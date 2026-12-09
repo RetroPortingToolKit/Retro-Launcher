@@ -67,4 +67,83 @@ DiscPruneResult prune_copied_disc_media(const fs::path& src_root,
 // folder (disc images and cartridge dumps alike).
 bool is_rom_or_disc_media_ext(const std::string& lower_ext);
 
+// One build of an install folder at a time. The hub and the CLI can both build
+// the same work tree; the second is refused while the first holds this lock.
+// The OS drops the lock when the process ends, killed or not (Windows: a file
+// opened with no sharing; elsewhere: flock on an open file).
+class WorkTreeLock {
+public:
+    WorkTreeLock() = default;
+    ~WorkTreeLock();
+    WorkTreeLock(const WorkTreeLock&) = delete;
+    WorkTreeLock& operator=(const WorkTreeLock&) = delete;
+
+    // False when another build holds it (or the file cannot be opened); *error
+    // says which.
+    bool acquire(const fs::path& lock_path, std::string* error = nullptr);
+    void release();
+    bool held() const { return held_; }
+
+private:
+    bool held_ = false;
+#if defined(_WIN32)
+    void* handle_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
+};
+
+// A build from a .chd (psx): psxrecomp's generate writes a .bin and .cue into
+// the work tree's disc folder and opens its targets for writing, through any
+// link already there. So the attempt owns that folder outright, in recorded
+// phases (record: <title_dir>/.retcomm-chd-attempt.json):
+//   intent  - the record exists, nothing moved yet;
+//   moved   - the old disc folder is now <disc>.retcomm-parked-<id>;
+//   created - a new, empty disc folder holds the marker .retcomm-chd-attempt
+//             with this attempt's id; generate runs into it.
+// end() (and the destructor, on every failure path) removes the new folder only
+// when its marker holds this id, moves the old folder back and deletes the
+// record. Nothing that existed before the attempt is opened for writing.
+// Callers hold the WorkTreeLock from before recover_chd_disc_attempt until end.
+class ChdDiscAttempt {
+public:
+    ChdDiscAttempt() = default;
+    ~ChdDiscAttempt();
+    ChdDiscAttempt(const ChdDiscAttempt&) = delete;
+    ChdDiscAttempt& operator=(const ChdDiscAttempt&) = delete;
+
+    bool begin(const fs::path& title_dir, const fs::path& disc_dir, std::string* message);
+    // True when the work tree is back as it was before begin. Safe to call twice.
+    bool end(std::string* message);
+
+    bool active() const { return active_; }
+    const std::string& id() const { return id_; }
+    const fs::path& parked_dir() const { return parked_; }
+
+private:
+    bool active_ = false;
+    std::string id_;
+    fs::path title_dir_;
+    fs::path disc_dir_;
+    fs::path parked_;
+};
+
+fs::path chd_attempt_record_path(const fs::path& title_dir);
+inline constexpr const char* kChdAttemptMarker = ".retcomm-chd-attempt";
+
+// Before any other change to the work tree, under the WorkTreeLock: finish a
+// killed attempt from its record and markers alone.
+//   no record          - nothing to do;
+//   phase intent       - the record is deleted; the disc folder is left as it is
+//                        (a parked folder whose disc folder is absent is moved
+//                        back: the kill came between the move and the record);
+//   phase moved/created - a disc folder holding the dead attempt's marker is
+//                        removed, then the parked folder is moved back if the
+//                        disc folder is absent. A disc folder with no marker or
+//                        another marker was not made by that attempt: nothing is
+//                        removed or overwritten, and this returns false with a
+//                        message naming both folders.
+// False also when the record cannot be read or a move fails; the build stops.
+bool recover_chd_disc_attempt(const fs::path& title_dir, std::string* message);
+
 } // namespace retcomm

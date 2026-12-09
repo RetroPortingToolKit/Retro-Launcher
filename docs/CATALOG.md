@@ -78,7 +78,7 @@ Title manifests may still set `bios_identity` to override the default, or
 | `rom_identity.sizes` | number[] | Optional byte lengths; when set, scan only hashes files of those sizes (disc dumps) |
 | `rom_identity.filenames` | string[] | Suggested basenames for the hub when unmatched (No-Intro / Redump); search hints, not hard matching |
 | `rom_identity.track_counts` | number[] | Optional exact cue TRACK counts (multi-track PSX); empty = no TOC gate |
-| `rom_identity.require_cue` | bool | Require a `.cue` bind (implied when any track_counts entry is > 1). PSX: `.cue`/`.bin` only — no `.iso`/`.chd` |
+| `rom_identity.require_cue` | bool | Require a `.cue` bind (implied when any track_counts entry is > 1). PSX: `.cue`/`.bin`, no `.iso`; a `.chd` only under the [CHD contract](#chd-discs-psx), which does not read this field |
 | `rom_extensions` | string[] | Scan filter, e.g. `[".sfc",".smc"]` |
 | `bios_identity` | object | Optional host BIOS / firmware the title needs |
 | `bios_identity.required` | bool | Default `true` when object present |
@@ -117,6 +117,40 @@ algorithm their gate uses).
 Identity should mirror what each game passes into `recomp-ui`
 (`known_sha1_hex` / `expected_crc` / MD5 tables / disc verify) so Retro and
 the game agree on “verified.”
+
+### CHD discs (psx)
+
+A PSX disc may also be a MAME CHD. The catalog needs no new field: a `.chd`
+matches the same digests as the disc's `Track 01.bin`. The launcher applies
+this contract (`verify_psx_chd`, `src/library/library_index.cpp`):
+
+1. Platform `psx` only.
+2. Accepted: CHD version 5 with CD track metadata, no parent, track 1 of type
+   `MODE2_RAW` with no pregap of either kind. Anything else is refused with one
+   scan line naming the file and the reason; a damaged block is a refusal.
+3. Track 1 bytes: every frame of track 1 in order, the first 2,352 bytes of
+   each 2,448-byte frame; subcode and the padding frames after the track are
+   not part of it.
+4. Identity: `crc32` / `md5` / `sha1` / `sha256` over those bytes. The CHD
+   header's own SHA-1 values are not used.
+5. Gate before decoding, from metadata alone: track 1's length (frames x
+   2,352) is in `sizes`, and the title may use a CHD (rule 10). A CHD no
+   title passes is not decoded.
+6. Cache: the index keeps the digests, the decoded length and the track
+   count under the file's path, size and modification time. The decoded
+   length, not the file size, is what `sizes` is compared with.
+7. A CHD row never keeps an old answer: when the file's size or time
+   changes, or the verifier refuses it, its title, digests and decoded length
+   are cleared first.
+8. `disc_serials` and `sizes` pick candidates only; they are never an
+   identity.
+9. The generated-code cache key is the track 1 digest, as for a `.bin`.
+10. Rollout: only a title with no `discs` and `track_counts` exactly `[1]`
+    takes a CHD, and the CHD must have one track. `require_cue` is not read.
+    For any other title the CHD stays unbound and the scan log names the rule.
+
+A `.cue` of the same title is preferred over a CHD. Play passes the `.chd`
+to the game. Import and RomM downloads do not take a `.chd` yet.
 
 ### Submission-ready `rom_identity` template
 

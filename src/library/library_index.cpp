@@ -47,11 +47,13 @@ LibraryFile file_from_json(const json& j) {
     f.title_id = j.value("title_id", "");
     f.matched_by = j.value("matched_by", "");
     f.origin = j.value("origin", "");
+    f.decoded_size = j.value("decoded_size", 0ull);
+    f.track_count = j.value("track_count", 0);
     return f;
 }
 
 json file_to_json(const LibraryFile& f) {
-    return json{{"path", f.path},
+    json j{{"path", f.path},
                 {"platform", f.platform},
                 {"ext", f.ext},
                 {"size", f.size},
@@ -63,6 +65,9 @@ json file_to_json(const LibraryFile& f) {
                 {"title_id", f.title_id},
                 {"matched_by", f.matched_by},
                 {"origin", f.origin}};
+    if (f.decoded_size) j["decoded_size"] = f.decoded_size;
+    if (f.track_count) j["track_count"] = f.track_count;
+    return j;
 }
 
 std::string lower_ext_str(const fs::path& p) {
@@ -260,6 +265,50 @@ fs::path companion_cue_path(const fs::path& dump_path) {
 
 } // namespace
 
+bool is_chd_path(const fs::path& path) { return lower_ext_str(path) == ".chd"; }
+
+PsxChdFacts psx_chd_facts(const LibraryFile& f) {
+    return PsxChdFacts{f.track_count, f.decoded_size, f.crc32, f.md5, f.sha1, f.sha256};
+}
+
+PsxChdFacts psx_chd_facts(const RomFile& f) {
+    return PsxChdFacts{f.track_count, f.decoded_size, f.crc32, f.md5, f.sha1, f.sha256};
+}
+
+bool psx_chd_title_eligible(const Title& title, std::string* why) {
+    auto refuse = [&](const std::string& reason) {
+        if (why) *why = reason;
+        return false;
+    };
+    if (title.platform != "psx") return refuse(title.id + " is not a psx title");
+    if (!title.rom_identity.discs.empty())
+        return refuse(title.id + " is multi-disc; a CHD stands in for single-disc titles only");
+    const auto& counts = title.rom_identity.track_counts;
+    if (counts.size() != 1 || counts.front() != 1)
+        return refuse(title.id + " is not listed as single-track; a CHD stands in for "
+                                 "single-track titles only");
+    return true;
+}
+
+bool verify_psx_chd(const PsxChdFacts& facts, const Title& title, std::string* why) {
+    if (!psx_chd_title_eligible(title, why)) return false;
+    auto refuse = [&](const std::string& reason) {
+        if (why) *why = reason;
+        return false;
+    };
+    if (facts.track_count != 1)
+        return refuse("the CHD has " + std::to_string(facts.track_count) + " tracks, " +
+                      title.id + " has 1");
+    if (facts.track1_bytes == 0 || title.rom_identity.sizes.empty() ||
+        !size_in_identity(title.rom_identity, facts.track1_bytes))
+        return refuse("track 1 is " + std::to_string(facts.track1_bytes) +
+                      " bytes, not a size " + title.id + " lists");
+    if (!digest_matches_identity(title.rom_identity, facts.crc32, facts.md5, facts.sha1,
+                                 facts.sha256, nullptr))
+        return refuse("track 1 digests are not " + title.id + "'s");
+    return true;
+}
+
 void LibraryIndex::rebuild_path_map() {
     by_path.clear();
     by_path.reserve(files.size());
@@ -352,7 +401,8 @@ int count_cue_tracks(const fs::path& cue_path) {
 
 bool rom_identity_toc_ok(const RomIdentity& id, const fs::path& matched_path) {
     const std::string ext = lower_ext_str(matched_path);
-    // Never accept cooked ISO / CHD for disc identity (no reliable multi-track).
+    // Never accept a cooked ISO for disc identity (no reliable multi-track). A
+    // .chd is judged by verify_psx_chd, never here: this has no decoded facts.
     if (ext == ".iso" || ext == ".chd") return false;
 
     if (is_selfcontained_image_ext(ext)) {
@@ -395,7 +445,8 @@ int rom_path_rank(const std::string& ext) {
     if (ext == ".sfc" || ext == ".z64" || ext == ".gba" || ext == ".md") return 1;
     if (ext == ".bin" || ext == ".gen" || ext == ".smd") return 2;
     if (ext == ".smc" || ext == ".n64" || ext == ".v64") return 3;
-    // .iso/.chd intentionally ranked last and rejected by rom_identity_toc_ok.
+    // .iso/.chd ranked last: a .cue is always preferred. .iso is rejected by
+    // rom_identity_toc_ok; a .chd binds only through verify_psx_chd.
     if (ext == ".chd") return 4;
     if (ext == ".iso") return 5;
     return 9;
@@ -539,7 +590,6 @@ PurgeMissingResult purge_missing_library_files(LibraryIndex& index,
 
 void merge_scan_into_index(LibraryIndex& index, const Catalog& catalog,
                            const ScanResult& scan, const fs::path& library_root) {
-    (void)catalog;
     if (!library_root.empty()) index.library_root = library_root.string();
 
     std::unordered_set<std::string> seen;
@@ -558,6 +608,8 @@ void merge_scan_into_index(LibraryIndex& index, const Catalog& catalog,
         if (rf.crc32.empty() && rf.md5.empty() && rf.sha1.empty() && rf.sha256.empty()) continue;
         for (const auto& m : scan.matches) {
             if (!m.title || rf.platform != m.title->platform) continue;
+            // A .chd binds through verify_psx_chd only, never by digest alone (G7).
+            if (is_chd_path(rf.path) && !verify_psx_chd(psx_chd_facts(rf), *m.title)) continue;
             bool hit = false;
             std::string by;
             if (!m.title->rom_identity.crc32.empty() && !rf.crc32.empty()) {
@@ -613,6 +665,27 @@ void merge_scan_into_index(LibraryIndex& index, const Catalog& catalog,
 
         LibraryFile* existing = index.find_path_mut(path);
         LibraryFile f = existing ? *existing : LibraryFile{};
+        // CHD contract item 7: a .chd row holds only what this pass established
+        // (decoded, or a cache hit on the same path, size and mtime). A file that
+        // was replaced, refused or not decoded keeps no old title, digests or
+        // decoded length.
+        const bool chd = is_chd_path(rf.path);
+        const bool rf_hashed =
+            !rf.crc32.empty() || !rf.md5.empty() || !rf.sha1.empty() || !rf.sha256.empty();
+        if (chd) {
+            // Kept only when this pass did not decode it, the file is the one the
+            // row describes, and the row still passes the verifier.
+            bool keep = false;
+            if (!rf_hashed && existing && existing->size == size &&
+                existing->mtime_sec == mtime && existing->decoded_size > 0) {
+                keep = true;
+                if (!existing->title_id.empty()) {
+                    const Title* t = catalog.find(existing->title_id);
+                    keep = t && verify_psx_chd(psx_chd_facts(*existing), *t);
+                }
+            }
+            if (!keep) f = LibraryFile{};
+        }
         f.path = path;
         f.platform = rf.platform;
         f.ext = rf.ext;
@@ -625,6 +698,10 @@ void merge_scan_into_index(LibraryIndex& index, const Catalog& catalog,
         // A row found both ways is explicit: removing a configured folder
         // must not drop a file a --rom-dir scan also found.
         if (f.origin != kOriginExplicit && !rf.origin.empty()) f.origin = rf.origin;
+        if (chd && rf_hashed) {
+            f.decoded_size = rf.decoded_size;
+            f.track_count = rf.track_count;
+        }
         auto mit = match_by_path.find(path);
         if (mit != match_by_path.end()) {
             f.title_id = mit->second.first;
@@ -882,7 +959,9 @@ std::size_t rematch_library_titles(LibraryIndex& index, const Catalog& catalog) 
             std::string by;
             if (!digest_matches_identity(t.rom_identity, f.crc32, f.md5, f.sha1, f.sha256, &by))
                 continue;
-            if (!rom_identity_toc_ok(t.rom_identity, f.path)) continue;
+            if (is_chd_path(f.path) ? !verify_psx_chd(psx_chd_facts(f), t)
+                                    : !rom_identity_toc_ok(t.rom_identity, f.path))
+                continue;
             f.title_id = t.id;
             f.matched_by = by;
             ++bound;
@@ -981,6 +1060,13 @@ BindDownloadResult bind_downloaded_rom_to_index(LibraryIndex& index, const Title
     BindDownloadResult r;
     if (!title.has_rom_identity()) {
         r.message = "catalog title has no rom_identity";
+        return r;
+    }
+    // Not in this step: a downloaded or imported .chd (G7, G16). A .chd gets a
+    // title only from a library scan, through verify_psx_chd.
+    if (is_chd_path(saved_path)) {
+        r.message = "a .chd is not bound from a download yet: put it in the library's psx "
+                    "folder and scan";
         return r;
     }
     std::error_code ec;
