@@ -14964,6 +14964,98 @@ void overlay_path_row(HubModel& hub, SDL_Window* window, const retcomm::hub::ove
     ImGui::PopID();
 }
 
+// Library settings → Folders: each system's own game and BIOS folders, one row
+// per folder with Add and Remove, as Install locations has. A row opens a
+// dialog: the system, the folder, Browse, Remove, Done. The picker answers the
+// row by id (HubModel::folder_pick_system_row).
+void draw_system_folder_rows(HubModel& hub, SDL_Window* window, const retcomm::hub::overlay::Metrics& m) {
+    namespace ov = retcomm::hub::overlay;
+    using retcomm::hub::SystemFolderRow;
+    auto& st = hub.settings;
+    auto& sf = st.system_folders;
+    static char plat_buf[64];
+    static char path_buf[2048];
+    static bool path_active = false;
+    int remove_id = 0;
+    for (size_t i = 0; i < sf.rows.size(); ++i) {
+        SystemFolderRow& row = sf.rows[i];
+        ImGui::PushID(row.id);
+        const std::string label = (row.platform.empty() ? std::string("(system)") : row.platform) +
+                                  (row.bios ? "  BIOS" : "  games");
+        if (ov::setting_row(m, "row", label.c_str(), row.path.empty() ? std::string("not set") : row.path,
+                            "Tap to change the system or the folder, or remove it."))
+            ImGui::OpenPopup("##sf");
+        if (ImGui::IsPopupOpen("##sf")) {
+            const ImGuiViewport* vp = ImGui::GetMainViewport();
+            ImGui::SetNextWindowPos(ImVec2(vp->GetCenter().x, vp->Size.y * 0.2f), ImGuiCond_Always, ImVec2(0.5f, 0.f));
+            ImGui::SetNextWindowSize(ImVec2(std::min(720.f, vp->Size.x * 0.94f), 0.f));
+            ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(8, 10, 14, 250));
+            ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, IM_COL32(0, 0, 0, 150));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.f);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.f, 14.f));
+            const bool open = ImGui::BeginPopupModal("##sf", nullptr,
+                                                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                                         ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+            ImGui::PopStyleVar(2);
+            ImGui::PopStyleColor(2);
+            if (open) {
+                if (ImGui::IsWindowAppearing()) {
+                    copy_buf(plat_buf, sizeof plat_buf, row.platform);
+                    path_active = false;
+                }
+                // A picker answer lands in the row; show it unless the field is being typed in.
+                if (!path_active) copy_buf(path_buf, sizeof path_buf, row.path);
+                ImGui::TextUnformatted("System (catalog platform, for example psx)");
+                ImGui::SetNextItemWidth(-1.f);
+                if (hub_input_text("##plat", plat_buf, sizeof plat_buf)) {
+                    row.platform = plat_buf;
+                    sf.edited = true;
+                    st.dirty = true;
+                }
+                ImGui::TextUnformatted(row.bios ? "BIOS folder" : "Game folder");
+                ImGui::SetNextItemWidth(-1.f);
+                if (hub_input_text("##path", path_buf, sizeof path_buf)) {
+                    retcomm::hub::set_system_folder_path(sf, row.id, path_buf);
+                    st.dirty = true;
+                }
+                path_active = ImGui::IsItemActive();
+                ImGui::Dummy(ImVec2(0, 6));
+                bool pick_busy = false;
+                {
+                    std::lock_guard<std::mutex> lock(hub.folder_pick_mu);
+                    pick_busy = hub.folder_pick_busy;
+                }
+                ImGui::BeginDisabled(pick_busy);
+                if (ov::action_button(pick_busy ? "Waiting for the folder picker..." : "Browse...", true, 0.f)) {
+                    hub.folder_pick_system_row = row.id;
+                    begin_folder_pick(hub, window, FolderPickTarget::SystemFolder, path_buf);
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                if (ov::action_button("Remove", false, 0.f)) {
+                    remove_id = row.id;
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::SameLine();
+                if (ov::action_button("Done", false, 0.f) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+                    ImGui::CloseCurrentPopup();
+                ImGui::EndPopup();
+            }
+        }
+        ImGui::PopID();
+    }
+    if (remove_id && retcomm::hub::remove_system_folder_row(sf, remove_id)) st.dirty = true;
+    if (ov::setting_row(m, "addgame", "Add a game folder", "Add",
+                        "A folder of one system's games, anywhere on disk (for example psx: E:\\PS1).")) {
+        retcomm::hub::add_system_folder_row(sf, "", false);
+        st.dirty = true;
+    }
+    if (ov::setting_row(m, "addbios", "Add a BIOS folder", "Add", "A folder of one system's BIOS files.")) {
+        retcomm::hub::add_system_folder_row(sf, "", true);
+        st.dirty = true;
+    }
+}
+
 // A short text kept in a fixed buffer, as a row and its dialog.
 bool overlay_text_row(const retcomm::hub::overlay::Metrics& m, const char* id, const char* label, char* buf, size_t n,
                       const char* hint, const char* description, bool secret = false) {
@@ -15125,6 +15217,14 @@ void draw_shell_library_settings(HubModel& hub, const Theme& th, SDL_Window* win
                                  "comma-separated folder names",
                                  "Folder names the scan skips, separated by commas."))
                 st.dirty = true;
+#if !defined(__ANDROID__)
+            // Android's picker maps only some document trees (LauncherActivity), so
+            // these rows wait for a later version there.
+            overlay_group_label("Each system's own folders");
+            ov::muted("Game and BIOS folders anywhere on disk, one system each. A scan walks them beside "
+                      "the folders above; taking one out drops what was found only there.");
+            draw_system_folder_rows(hub, window, m);
+#endif
             overlay_group_label("Retro's own folder");
             ov::value_row(m, "root", "Retro data folder", hub.paths.data_dir.string());
             if (overlay_action_row(m, "openroot", "Open the data folder", "Open",
@@ -19389,8 +19489,10 @@ int main(int argc, char** argv) {
     // left a stray data folder at the default location that then collided with
     // whatever the user picked a moment later. complete_setup() does this work
     // once the location is settled.
+    // A game folder of either kind (library_root or a per-system folder)
+    // means setup was done, by the wizard or by hand.
     const bool setup_pending = !retcomm::hub_setup_completed(hub.paths, hub.exe_dir) &&
-                               hub.cfg.library_root.empty();
+                               !hub.cfg.has_rom_folders();
 
     bool catalog_updated = false;
     if (!setup_pending) {
@@ -20390,6 +20492,8 @@ int main(int argc, char** argv) {
     // Self-update / hard-reset apply scripts wait on this PID. Prefer a fast
     // exit over a graceful join that can hang on prefetch/launch workers and
     // leave the apply bat stuck until timeout.
+    // A running cover fetch claims no new titles; the ones in flight finish.
+    hub.boxart_cancel.store(true);
     if (hub.request_exit.load()) {
         hub.cancel_prefetch_updates();
         if (hub.prefetch_worker.joinable()) hub.prefetch_worker.detach();

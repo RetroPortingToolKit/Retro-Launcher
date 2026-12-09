@@ -107,6 +107,7 @@ cp "$WORK/$ABI/openssl-3.6.3/LICENSE.txt" "$STAGE/assets/retcomm/licenses/OpenSS
 IMGUI="$(sed -n 's/^RETCOMM_IMGUI_DIR:[A-Z]*=//p' "$BUILD/CMakeCache.txt")"
 cp "$IMGUI/LICENSE.txt" "$STAGE/assets/retcomm/licenses/dear-imgui.txt"
 cp "$ROOT/third_party/miniz/LICENSE" "$STAGE/assets/retcomm/licenses/miniz.txt"
+cp "$ROOT/third_party/libchdr/LICENSE.txt" "$STAGE/assets/retcomm/licenses/libchdr.txt"
 cp "$ROOT/third_party/nlohmann/LICENSE.MIT" "$STAGE/assets/retcomm/licenses/nlohmann-json.txt"
 sed -n '/^This software is available under 2 licenses/,$p' "$ROOT/third_party/stb/stb_image.h" \
   > "$STAGE/assets/retcomm/licenses/stb.txt"

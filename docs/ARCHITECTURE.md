@@ -87,17 +87,43 @@ outside its own folder.
 
 1. Load catalog titles + `rom_identity` (CRC32 / SHA-1 / SHA-256 / disc serial).
 2. Resolve RomM/ES-style folders under `library_root` via `platform_folders`
-   (e.g. catalog `psx` → disk `ps/`). Never walk the whole tree blindly.
+   (e.g. catalog `psx` → disk `ps/`), then each platform's own folders anywhere
+   on disk (`platform_rom_dirs`; BIOS: `platform_bios_dirs`). Either kind alone
+   is enough to scan. A listed folder that is missing or unreadable is an error
+   line in the scan, and its index rows are kept. One folder serves one
+   platform: a folder listed for two is refused when the config loads. A folder
+   inside another of the same platform is walked once. `scan --rom-dir` and
+   `bios scan --bios-dir` walk only the roots given. Never walk the whole tree
+   blindly.
 3. Index candidates by extension per platform; hash only when that platform has
    a title with CRC/SHA-1/SHA-256 identity. Skip `exclude_dirs` (`torrents`, …).
    Reuse hashes from `library-index.json` when `path+size+mtime` is unchanged.
    `scan --full` / hub Full Rescan ignores the cache and rebuilds the index.
 4. Join: file hash ∈ title identity → **ready** / **installable**. Prefer `.cue`
    / cart dumps for launch staging. Hashed `.bin` dumps promote a companion
-   `.cue` (same stem or `FILE` reference). `.iso`/`.chd` are rejected for PSX
-   (cannot reliably expand to multi-track Redump).
+   `.cue` (same stem or `FILE` reference). `.iso` is rejected for PSX (cannot
+   reliably expand to multi-track Redump). A PSX `.chd` is accepted for a
+   single-disc, single-track title only, under the CHD identity contract in
+   [CATALOG.md](CATALOG.md#chd-discs-psx): the scan decodes track 1
+   (`src/library/chd_reader.cpp`, vendored libchdr) and `verify_psx_chd` is the
+   only way the file gets a title. A `.cue` of the same title is preferred.
+   Play passes the `.chd` to the game. A build from a `.chd` does not link
+   library tracks into the work tree: it moves the disc folder aside, lets
+   generate write into a new one, and puts the old one back after generate
+   (`ChdDiscAttempt`, `src/build/disc_stage.cpp`). One build per install folder
+   at a time (`.retcomm-build.lock`); a killed attempt is recovered from its
+   record (`.retcomm-chd-attempt.json`) at the next build.
 5. Persist matches to the library index; `launch` reads preferred ROM path
-   without rescanning (disc titles prefer companion `.cue`).
+   without rescanning (disc titles prefer companion `.cue`). A scan records
+   each walk as (folder, platform, completed); a row the scan did not see is
+   dropped only when a completed walk of its own platform covers its path, so
+   a platform-scoped scan or an unplugged drive never drops other rows. Each
+   row records its origin, `configured` or `explicit` (found under a
+   `--rom-dir` / `--bios-dir` root; a row found both ways is `explicit`).
+   Taking a per-system folder out of Settings queues a job, serialized with
+   the scans, that drops the `configured` rows under it that no remaining
+   folder of the platform holds, and re-binds every title that listed a
+   dropped path (one dump can serve several titles).
 6. Surface matches in `scan` / `library` / (later) hub UI.
 
 ## Install layout

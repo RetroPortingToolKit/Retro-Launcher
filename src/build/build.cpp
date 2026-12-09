@@ -2548,12 +2548,15 @@ PackEnsureResult harvest_embedded_toolchain(const Paths& paths, const Title& tit
 void prune_build_tree_after_success(const fs::path& src_root, const fs::path& build_dir,
                                     bool auto_clean_build_dirs,
                                     const std::string& game_config_rel,
-                                    BuildOutputFn on_output) {
+                                    BuildOutputFn on_output, bool prune_disc_media = true) {
     std::error_code ec;
     // Optional: drop cmake intermediates to save disk (next update rebuilds cold).
     if (auto_clean_build_dirs && !build_dir.empty()) fs::remove_all(build_dir, ec);
     // Always drop leftover embedded toolchain/ (compilers live in the shared cache).
     prune_embedded_toolchain(src_root);
+    // A .chd build leaves the disc folder as it was before the build
+    // (ChdDiscAttempt), so there is nothing of its own here to reclaim.
+    if (!prune_disc_media) return;
     // An install folder never keeps a disc image. Where the tracks were linked
     // from the library this finds nothing; where the host refused links,
     // prepare_disc copied the set and this is what reclaims it.
@@ -4340,6 +4343,19 @@ InstallResult build_title(const Paths& paths_in, const Title& title, const Build
         result.message = "ROM path not found: " + opts.rom_path.string();
         return result;
     }
+    const bool chd_disc = is_chd_path(opts.rom_path);
+    if (chd_disc && title.platform != "psx") {
+        result.message = "a .chd builds only psx titles: " + opts.rom_path.string();
+        return result;
+    }
+    // G21: a title that needs a retail BIOS fails at generate without one; say
+    // so before the toolchain and tools are fetched and built.
+    if (resolve_generate_engine(title) == "psxrecomp" && title.requires_bios() &&
+        !opts.use_openbios && opts.bios_path.empty()) {
+        result.message = title.id + " needs a BIOS dump to build — run retcomm bios scan, "
+                         "or pass --bios PATH";
+        return result;
+    }
 
     if (result.plan.installed && !opts.force && result.plan.record &&
         result.plan.record->method == "build" &&
@@ -4353,6 +4369,28 @@ InstallResult build_title(const Paths& paths_in, const Title& title, const Build
                          " — use --force to rebuild\n";
         return result;
     }
+
+    // One build of this install folder at a time (the hub and the CLI share it),
+    // held from before recovery until this function returns. Then finish any
+    // CHD attempt a killed build left, before anything else changes.
+    const fs::path title_dir = paths.apps_dir / title.install_dir_name;
+    WorkTreeLock work_lock;
+    {
+        std::string lock_err;
+        if (!work_lock.acquire(title_dir / ".retcomm-build.lock", &lock_err)) {
+            result.message = "cannot build " + title.id + ": " + lock_err;
+            return result;
+        }
+        std::string rec_msg;
+        if (!recover_chd_disc_attempt(title_dir, &rec_msg)) {
+            result.message = "cannot build " + title.id + ": " + rec_msg;
+            return result;
+        }
+        if (!rec_msg.empty() && opts.on_output) opts.on_output("disc: " + rec_msg);
+    }
+    // Declared after the lock, so it is undone (if still active) before the lock
+    // is released, on every return below.
+    ChdDiscAttempt chd_attempt;
 
     auto src = ensure_source_tree(paths, title, opts.source_dir, opts.force, opts.on_progress,
                                   opts.hint_latest_tag, opts.engines_dir);
@@ -4642,7 +4680,25 @@ InstallResult build_title(const Paths& paths_in, const Title& title, const Build
             // work tree unless each destination already resolves to its source.
             // Link the library tracks in first so a 700 MB dump is never
             // duplicated into the install folder (issue #8).
-            {
+            if (chd_disc) {
+                // generate writes its .bin/.cue into the disc folder. The attempt
+                // moves the folder that is there aside (with any library links
+                // in it) and gives generate a new one; it is undone after
+                // generate, on success and on every failure.
+                if (opts.on_output)
+                    opts.on_output("disc: .chd source — library tracks are not linked; "
+                                   "generate writes into a disc folder of its own");
+                DiscWorkTreeSpec spec;
+                const fs::path disc_dir = read_disc_work_tree_spec(src.root, cfg, &spec)
+                                              ? spec.dir
+                                              : src.root / "disc";
+                std::string attempt_msg;
+                if (!chd_attempt.begin(title_dir, disc_dir, &attempt_msg)) {
+                    result.message = "cannot prepare the disc folder for a .chd build: " +
+                                     attempt_msg;
+                    return result;
+                }
+            } else {
                 const DiscStageResult staged =
                     stage_disc_tracks_from_library(src.root, cfg, opts.rom_path);
                 if (opts.on_output && !staged.message.empty())
@@ -4786,6 +4842,17 @@ InstallResult build_title(const Paths& paths_in, const Title& title, const Build
             result.message = "generate finished but expected sources are missing under " +
                              src.root.string();
             return result;
+        }
+        if (chd_attempt.active()) {
+            std::string end_msg;
+            if (!chd_attempt.end(&end_msg)) {
+                result.message = "generate succeeded, but the disc folder was not restored: " +
+                                 end_msg;
+                return result;
+            }
+            if (opts.on_output)
+                opts.on_output("disc: removed the disc image generate wrote from the .chd; "
+                               "the disc folder is as it was before the build");
         }
         write_psx_bios_stamp(psx_bios_gen_dir(src.root), bios_emitter_sig);
         std::string cache_note;
@@ -5171,7 +5238,8 @@ InstallResult build_title(const Paths& paths_in, const Title& title, const Build
     if (auto_clean)
         progress(opts.on_progress, "Cleaning cmake build directory…", 0.97f);
     prune_build_tree_after_success(src.root, build_dir, auto_clean,
-                                   title.build.generate.config, opts.on_output);
+                                   title.build.generate.config, opts.on_output,
+                                   /*prune_disc_media=*/!chd_disc);
     prune_stale_source_tag_dirs(paths.apps_dir / title.install_dir_name / "src", src.root);
 
     CacheGcResult gc;

@@ -2,10 +2,16 @@
 
 #include "../platform/ini_text.hpp"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cstdio>
 #include <fstream>
+#include <random>
 #include <set>
+#include <sstream>
 #include <system_error>
 
 #if defined(_WIN32)
@@ -16,6 +22,10 @@
 #ifndef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
 #define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 0x2
 #endif
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 #endif
 
 namespace retcomm {
@@ -344,6 +354,305 @@ DiscPruneResult prune_copied_disc_media(const fs::path& src_root, const std::str
     }
 
     return r;
+}
+
+// ---- WorkTreeLock ---------------------------------------------------------
+
+WorkTreeLock::~WorkTreeLock() { release(); }
+
+bool WorkTreeLock::acquire(const fs::path& lock_path, std::string* error) {
+    if (held_) return true;
+    std::error_code ec;
+    if (lock_path.has_parent_path()) fs::create_directories(lock_path.parent_path(), ec);
+#if defined(_WIN32)
+    // No sharing: a second open, from this process or another, fails until the
+    // handle closes. DELETE_ON_CLOSE leaves no file behind, killed or not.
+    HANDLE h = CreateFileW(lock_path.wstring().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE,
+                           nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        if (error) {
+            *error = (err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED)
+                         ? "another build of this install is running (lock " +
+                               lock_path.string() + ")"
+                         : "cannot open the build lock " + lock_path.string() +
+                               " (error " + std::to_string(err) + ")";
+        }
+        return false;
+    }
+    handle_ = h;
+#else
+    const int fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        if (error) *error = "cannot open the build lock " + lock_path.string();
+        return false;
+    }
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        ::close(fd);
+        if (error)
+            *error = "another build of this install is running (lock " + lock_path.string() + ")";
+        return false;
+    }
+    fd_ = fd;
+#endif
+    held_ = true;
+    return true;
+}
+
+void WorkTreeLock::release() {
+    if (!held_) return;
+#if defined(_WIN32)
+    CloseHandle(static_cast<HANDLE>(handle_));
+    handle_ = nullptr;
+#else
+    // The file stays: unlinking it would let a waiting opener lock a dead inode.
+    ::flock(fd_, LOCK_UN);
+    ::close(fd_);
+    fd_ = -1;
+#endif
+    held_ = false;
+}
+
+// ---- CHD disc attempt -------------------------------------------------------
+
+namespace {
+
+std::string new_attempt_id() {
+    std::random_device rd;
+    std::mt19937_64 gen((static_cast<std::uint64_t>(rd()) << 32) ^ rd() ^
+                        static_cast<std::uint64_t>(
+                            std::chrono::steady_clock::now().time_since_epoch().count()));
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(gen()));
+    return buf;
+}
+
+fs::path parked_path_for(const fs::path& disc_dir, const std::string& id) {
+    fs::path p = disc_dir;
+    p += ".retcomm-parked-" + id;
+    return p;
+}
+
+struct AttemptRecord {
+    std::string id;
+    std::string phase;
+    fs::path disc_dir;
+    fs::path parked;
+};
+
+// Write to a temp name, then rename over the record: a kill leaves the old
+// record or the new one, never half of one.
+bool write_record(const fs::path& title_dir, const AttemptRecord& r, std::string* why) {
+    const fs::path path = chd_attempt_record_path(title_dir);
+    fs::path tmp = path;
+    tmp += ".tmp";
+    nlohmann::json j = {{"id", r.id},
+                        {"phase", r.phase},
+                        {"disc_dir", r.disc_dir.u8string()},
+                        {"parked", r.parked.u8string()}};
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            if (why) *why = "cannot write " + tmp.string();
+            return false;
+        }
+        out << j.dump(2) << "\n";
+        if (!out) {
+            if (why) *why = "cannot write " + tmp.string();
+            return false;
+        }
+    }
+    std::error_code ec;
+    fs::rename(tmp, path, ec);
+    if (ec) {
+        if (why) *why = "cannot replace " + path.string() + ": " + ec.message();
+        return false;
+    }
+    return true;
+}
+
+bool read_record(const fs::path& title_dir, AttemptRecord* r, std::string* why) {
+    const fs::path path = chd_attempt_record_path(title_dir);
+    try {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) {
+            if (why) *why = "cannot read " + path.string();
+            return false;
+        }
+        const nlohmann::json j = nlohmann::json::parse(in);
+        r->id = j.at("id").get<std::string>();
+        r->phase = j.at("phase").get<std::string>();
+        r->disc_dir = fs::u8path(j.at("disc_dir").get<std::string>());
+        r->parked = fs::u8path(j.at("parked").get<std::string>());
+    } catch (const std::exception& e) {
+        if (why) *why = "cannot read " + path.string() + ": " + e.what();
+        return false;
+    }
+    if (r->id.empty() || r->disc_dir.empty() || r->parked.empty()) {
+        if (why) *why = path.string() + " is incomplete";
+        return false;
+    }
+    return true;
+}
+
+// The id in <dir>/.retcomm-chd-attempt; empty when there is no marker.
+std::string read_marker(const fs::path& dir) {
+    std::ifstream in(dir / kChdAttemptMarker, std::ios::binary);
+    if (!in) return {};
+    std::string id;
+    std::getline(in, id);
+    while (!id.empty() && (id.back() == '\r' || id.back() == '\n' || id.back() == ' '))
+        id.pop_back();
+    return id;
+}
+
+// The shared second half of end() and recovery: remove the attempt's own disc
+// folder (marker = id), then put the parked folder back where it was.
+bool restore_disc_folder(const AttemptRecord& r, std::string* message) {
+    std::error_code ec;
+    if (fs::exists(r.disc_dir, ec)) {
+        const std::string marker = read_marker(r.disc_dir);
+        if (marker != r.id) {
+            if (message)
+                *message = "disc folder " + r.disc_dir.string() +
+                           (marker.empty() ? " has no attempt marker"
+                                           : " belongs to attempt " + marker) +
+                           ", so it was not made by attempt " + r.id +
+                           "; nothing was removed. The folder that was there before is " +
+                           r.parked.string() +
+                           ". Decide which to keep, then delete .retcomm-chd-attempt.json "
+                           "in the install folder.";
+            return false;
+        }
+        fs::remove_all(r.disc_dir, ec);
+        if (ec) {
+            if (message)
+                *message = "cannot remove the attempt's disc folder " + r.disc_dir.string() +
+                           ": " + ec.message();
+            return false;
+        }
+    }
+    if (fs::exists(r.parked, ec) && !fs::exists(r.disc_dir, ec)) {
+        fs::rename(r.parked, r.disc_dir, ec);
+        if (ec) {
+            if (message)
+                *message = "cannot move " + r.parked.string() + " back to " +
+                           r.disc_dir.string() + ": " + ec.message();
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+fs::path chd_attempt_record_path(const fs::path& title_dir) {
+    return title_dir / ".retcomm-chd-attempt.json";
+}
+
+ChdDiscAttempt::~ChdDiscAttempt() {
+    if (active_) end(nullptr);
+}
+
+bool ChdDiscAttempt::begin(const fs::path& title_dir, const fs::path& disc_dir,
+                           std::string* message) {
+    if (active_) return true;
+    std::error_code ec;
+    if (fs::exists(chd_attempt_record_path(title_dir), ec)) {
+        if (message)
+            *message = "an earlier CHD build attempt was not recovered: " +
+                       chd_attempt_record_path(title_dir).string();
+        return false;
+    }
+    id_ = new_attempt_id();
+    title_dir_ = title_dir;
+    disc_dir_ = disc_dir;
+    parked_ = parked_path_for(disc_dir, id_);
+    AttemptRecord r{id_, "intent", disc_dir_, parked_};
+    if (!write_record(title_dir_, r, message)) return false;
+    active_ = true;
+
+    if (fs::exists(disc_dir_, ec)) {
+        fs::rename(disc_dir_, parked_, ec);
+        if (ec) {
+            if (message)
+                *message = "cannot move the disc folder " + disc_dir_.string() + " aside: " +
+                           ec.message();
+            end(nullptr);
+            return false;
+        }
+    }
+    r.phase = "moved";
+    if (!write_record(title_dir_, r, message)) {
+        end(nullptr);
+        return false;
+    }
+    fs::create_directories(disc_dir_, ec);
+    {
+        std::ofstream out(disc_dir_ / kChdAttemptMarker, std::ios::binary | std::ios::trunc);
+        out << id_ << "\n";
+        if (ec || !out) {
+            if (message) *message = "cannot create the disc folder " + disc_dir_.string();
+            out.close();
+            end(nullptr);
+            return false;
+        }
+    }
+    r.phase = "created";
+    if (!write_record(title_dir_, r, message)) {
+        end(nullptr);
+        return false;
+    }
+    return true;
+}
+
+bool ChdDiscAttempt::end(std::string* message) {
+    if (!active_) return true;
+    AttemptRecord r{id_, "created", disc_dir_, parked_};
+    if (!restore_disc_folder(r, message)) {
+        // The record stays, so the next build's recovery stops with the same
+        // message instead of overwriting a folder this attempt did not make.
+        active_ = false;
+        return false;
+    }
+    std::error_code ec;
+    fs::remove(chd_attempt_record_path(title_dir_), ec);
+    active_ = false;
+    return true;
+}
+
+bool recover_chd_disc_attempt(const fs::path& title_dir, std::string* message) {
+    std::error_code ec;
+    const fs::path record = chd_attempt_record_path(title_dir);
+    if (!fs::exists(record, ec)) return true;
+    AttemptRecord r;
+    if (!read_record(title_dir, &r, message)) {
+        if (message)
+            *message += "; the build stops. Check the disc folder, then delete the record.";
+        return false;
+    }
+    if (r.phase == "intent") {
+        // Nothing of the work tree was changed, unless the kill came between
+        // the move and the phase write: then the disc folder is absent and the
+        // parked folder holds it.
+        if (fs::exists(r.parked, ec) && !fs::exists(r.disc_dir, ec)) {
+            fs::rename(r.parked, r.disc_dir, ec);
+            if (ec) {
+                if (message)
+                    *message = "cannot move " + r.parked.string() + " back to " +
+                               r.disc_dir.string() + ": " + ec.message();
+                return false;
+            }
+        }
+    } else if (!restore_disc_folder(r, message)) {
+        return false;
+    }
+    fs::remove(record, ec);
+    if (message)
+        *message = "recovered CHD build attempt " + r.id + " (phase " + r.phase + "): disc folder " +
+                   r.disc_dir.string() + " is as it was before";
+    return true;
 }
 
 } // namespace retcomm

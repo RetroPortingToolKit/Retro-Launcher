@@ -26,7 +26,37 @@ struct LibraryFile {
     std::string sha256;
     std::string title_id;   // empty if unmatched
     std::string matched_by; // crc32 | md5 | sha1 | sha256 | …
+    // kOriginConfigured or kOriginExplicit (romscan.hpp); empty for rows from
+    // an older index or a download bind. Saved in the index file.
+    std::string origin;
+    // .chd only: the digests above are of track 1 as decoded; these are its
+    // length (what sizes[] is compared with) and the disc's track count.
+    std::uint64_t decoded_size = 0;
+    int track_count = 0;
 };
+
+// What a scan learnt about a .chd: track 1 decoded and hashed (CHD identity
+// contract, docs/CATALOG.md).
+struct PsxChdFacts {
+    int track_count = 0;
+    std::uint64_t track1_bytes = 0;
+    std::string crc32, md5, sha1, sha256;
+};
+
+PsxChdFacts psx_chd_facts(const LibraryFile& f);
+PsxChdFacts psx_chd_facts(const RomFile& f);
+
+// Rollout rule: CHD stands in only for a single-disc, single-track psx title
+// (no discs[], track_counts exactly [1]). False sets *why.
+bool psx_chd_title_eligible(const Title& title, std::string* why = nullptr);
+
+// The only way a .chd gets a title: platform psx, the rollout rule, one track,
+// track 1's decoded length in sizes[], and a track 1 digest in rom_identity.
+// Used by the scan match, the secondary attach, the rematch and (refusing) the
+// direct bind. False sets *why to the rule that refused it.
+bool verify_psx_chd(const PsxChdFacts& facts, const Title& title, std::string* why = nullptr);
+
+bool is_chd_path(const fs::path& path);
 
 // Preferred launch binding for a catalog title.
 struct LibraryTitleBind {
@@ -59,8 +89,9 @@ struct LibraryIndex {
 LibraryIndex load_library_index(const fs::path& path);
 bool save_library_index(const fs::path& path, const LibraryIndex& index);
 
-// Merge a scan into the index: upsert seen files, drop vanished ones under
-// scanned roots, refresh title bindings / preferred paths.
+// Merge a scan into the index: upsert seen files, drop vanished ones of the
+// platform a completed walk covered (scan.coverage), refresh title bindings /
+// preferred paths.
 void merge_scan_into_index(LibraryIndex& index, const Catalog& catalog,
                            const ScanResult& scan, const fs::path& library_root);
 
@@ -73,6 +104,22 @@ struct PurgeMissingResult {
 };
 PurgeMissingResult purge_missing_library_files(LibraryIndex& index,
                                                const std::string& platform = {});
+
+// A per-system folder taken out of the config. Drops the rows a configured
+// scan found under a removed (platform, folder) that no remaining folder of
+// the same platform contains (`remaining`: platform -> configured_rom_roots).
+// Rows found by an explicit root stay. Every title that listed a dropped path
+// loses it and picks its preferred path again; a title left with no path has
+// no binding.
+struct FolderRemovalResult {
+    std::size_t removed_files = 0;
+    std::size_t titles_rebound = 0;
+    std::size_t removed_title_binds = 0;
+    std::vector<std::string> removed_paths;
+};
+FolderRemovalResult drop_removed_folder_rows(
+    LibraryIndex& index, const std::vector<PlatformFolderRef>& removed,
+    const std::map<std::string, std::vector<fs::path>>& remaining);
 
 // After RomM (or manual) download: hash dumps next to saved_path, enforce TOC,
 // and upsert the title bind into the library index (does not write disk).
