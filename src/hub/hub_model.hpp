@@ -591,6 +591,9 @@ struct HubModel {
     // watch a scan), and a 420px dialog floating over a dimmed library was the
     // wrong shape for that.
     bool show_library_panel = false;
+    // Library search box (hub_search.hpp): narrows Home's platform cards and
+    // every title grid; empty shows everything. UI thread only.
+    char library_search[128] = {};
     bool pending_open_menu = false;    // Legacy: opens the drawer next frame
     // Hamburger drawer (slides in from the left). `drawer_open` is the target,
     // `drawer_t` the animated position; focus flags hand the nav cursor over

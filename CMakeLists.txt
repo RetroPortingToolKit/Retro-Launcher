@@ -611,6 +611,10 @@ if(RETCOMM_HAVE_SDL3 AND RETCOMM_IMGUI_READY)
         add_executable(retro-hub-boxart-urls-test tests/hub_boxart_urls_test.cpp)
         target_include_directories(retro-hub-boxart-urls-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         add_test(NAME hub_boxart_urls COMMAND retro-hub-boxart-urls-test)
+        # Library search box (hub_search.hpp): case-insensitive words over name, id, author.
+        add_executable(retro-hub-search-test tests/hub_search_test.cpp)
+        target_include_directories(retro-hub-search-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        add_test(NAME hub_search COMMAND retro-hub-search-test)
         # parallel_for_index (hub_parallel.hpp): parallel cover fetch workers.
         add_executable(retro-hub-parallel-test tests/hub_parallel_test.cpp)
         target_include_directories(retro-hub-parallel-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

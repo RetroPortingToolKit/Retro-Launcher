@@ -1,6 +1,7 @@
 #include "hub/hub_boxart.hpp"
 #include "hub/hub_model.hpp"
 #include "hub/hub_osk.hpp"
+#include "hub/hub_search.hpp"
 #include "hub/hub_import.hpp"
 #include "hub/hub_overlay.hpp"
 #include "hub/hub_touch.hpp"
@@ -854,12 +855,55 @@ bool path_field_with_browse(const char* label, const char* input_id, char* buf, 
 
 bool title_has_rom_source(const TitleRow& r) { return r.has_rom || r.has_romm; }
 
-// Filter Unsupported Titles: keep rows with a ROM source, or anything already installed.
+bool library_search_active(const HubModel& hub) {
+    return !retcomm::hub::search_query_empty(hub.library_search);
+}
+
+// The search box, then Filter Unsupported Titles: keep rows with a ROM source,
+// or anything already installed.
 bool title_passes_library_filter(const TitleRow& r, const HubModel& hub) {
+    if (!retcomm::hub::title_matches_search(r.name, r.id, r.author, hub.library_search))
+        return false;
     if (!hub.cfg.filter_unsupported_titles) return true;
     if (title_has_rom_source(r)) return true;
     if (r.installed || r.install_dir_present || r.has_preserved_state) return true;
     return false;
+}
+
+// Set while the search field holds the keyboard (or let go of it this frame),
+// so the Escape that clears or leaves the field does not also go Back.
+bool g_search_field_busy = false;
+
+// The library's search box: a field and a Clear button on one line. A pad
+// reaches it with up from the grid and opens it with A (pad_a_opens_text_field
+// raises the on-screen keyboard); Ctrl+F jumps to it from a keyboard. Escape in
+// the field clears it, then leaves it.
+void draw_library_search(HubModel& hub) {
+    const bool active = library_search_active(hub);
+    const float clear_w = 90.f;
+    const float gap = ImGui::GetStyle().ItemSpacing.x;
+    ImGui::SetNextItemWidth(std::max(160.f, std::min(520.f, ImGui::GetContentRegionAvail().x -
+                                                                 clear_w - gap)));
+    if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_F, ImGuiInputFlags_RouteGlobal))
+        ImGui::SetKeyboardFocusHere();
+    hub_input_text_hint("##library_search", "Search games (name, id, author)  Ctrl+F",
+                        hub.library_search, sizeof hub.library_search,
+                        ImGuiInputTextFlags_EscapeClearsAll | ImGuiInputTextFlags_AutoSelectAll);
+    g_search_field_busy = ImGui::IsItemActive() || ImGui::IsItemDeactivated();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!active);
+    if (ImGui::Button("Clear##library_search", ImVec2(clear_w, 0)))
+        hub.library_search[0] = '\0';
+    ImGui::EndDisabled();
+}
+
+// What an empty page says while a search is narrowing it.
+void draw_search_no_matches(const HubModel& hub, const Theme& th) {
+    ImGui::Dummy(ImVec2(0, 12.f));
+    ImGui::PushStyleColor(ImGuiCol_Text, th.text_muted);
+    ImGui::TextWrapped("No matches for \"%s\". Clear the search to see every game.",
+                       hub.library_search);
+    ImGui::PopStyleColor();
 }
 
 const char* chip_label(const TitleRow& r) {
@@ -1908,6 +1952,8 @@ void draw_library(HubModel& hub, BoxartCache& boxart, const Theme& th) {
                 break;
         }
     }
+    draw_library_search(hub);
+    const bool searching = library_search_active(hub);
 
     std::lock_guard<std::mutex> lock(hub.mu);
 
@@ -1972,10 +2018,11 @@ void draw_library(HubModel& hub, BoxartCache& boxart, const Theme& th) {
             cards.push_back({plat, platform_display_name(plat),
                              std::to_string(n) + (n == 1 ? " title" : " titles")});
         }
+        if (cards.empty() && searching) draw_search_no_matches(hub, th);
 #if defined(__ANDROID__)
         // The library lists only what plays here (title_runs_on_host): until a
         // title bundle is installed, nothing.
-        if (cards.empty()) {
+        if (cards.empty() && !searching) {
             ImGui::Dummy(ImVec2(0, 24.f));
             ImGui::PushStyleColor(ImGuiCol_Text, th.text_muted);
             ImGui::TextWrapped(
@@ -2098,8 +2145,10 @@ void draw_library(HubModel& hub, BoxartCache& boxart, const Theme& th) {
             }
             if (!sel_drawn) hub.selected = first_drawn >= 0 ? first_drawn : 0;
             // Its last title went (an uninstalled local recomp): back to Home,
-            // where the platform no longer is.
-            if (first_drawn < 0 && !plat_filter.empty()) go_home(hub);
+            // where the platform no longer is. A search that matches nothing
+            // here stays on the page and says so instead.
+            if (first_drawn < 0 && searching) draw_search_no_matches(hub, th);
+            else if (first_drawn < 0 && !plat_filter.empty()) go_home(hub);
         }
 
         // Centre the block of columns and leave the lift room at the top, the
@@ -2190,7 +2239,7 @@ void draw_library(HubModel& hub, BoxartCache& boxart, const Theme& th) {
     if (hub.library_nav == retcomm::hub::LibraryNav::Titles && !hub.drawer_open &&
         !hub.log_overlay_open &&
         !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) &&
-        !ImGui::IsAnyItemActive() &&
+        !ImGui::IsAnyItemActive() && !g_search_field_busy &&
         (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
          ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
         go_home(hub);
@@ -9923,6 +9972,9 @@ void draw_shell_library(HubModel& hub, BoxartCache& boxart, const Theme& th,
     if (platforms_level) g_detail_all = false;
 
     ImGui::BeginChild("##slib", ImVec2(0, 0), ImGuiChildFlags_NavFlattened);
+    draw_library_search(hub);
+    ImGui::Dummy(ImVec2(0.f, 6.f));
+    const bool searching = library_search_active(hub);
     {
         std::lock_guard<std::mutex> lock(hub.mu);
         const float gap = 14.f;
@@ -9935,7 +9987,9 @@ void draw_shell_library(HubModel& hub, BoxartCache& boxart, const Theme& th,
                 ++counts[r.platform].first;
                 if (r.installed) ++counts[r.platform].second;
             }
-            if (counts.empty()) {
+            if (counts.empty() && searching) {
+                draw_search_no_matches(hub, th);
+            } else if (counts.empty()) {
                 ov::muted("No games for this device yet. Games run here through a core: install a "
                           "title bundle from Settings, Add / scan files, Install title (.zip).");
             }
@@ -10093,7 +10147,8 @@ void draw_shell_library(HubModel& hub, BoxartCache& boxart, const Theme& th,
                 ++n;
                 ImGui::PopID();
             }
-            if (n == 0) ov::muted(g_lib_filter == 0 ? "No games here yet." : "Nothing matches this filter.");
+            if (n == 0 && searching) draw_search_no_matches(hub, th);
+            else if (n == 0) ov::muted(g_lib_filter == 0 ? "No games here yet." : "Nothing matches this filter.");
             ImGui::SetCursorPos(ImVec2(origin.x, y + row_h + gap));
             ImGui::Dummy(ImVec2(0.f, 0.f));
         }
