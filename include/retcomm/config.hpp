@@ -115,6 +115,9 @@ struct AppConfig {
     int keep_release_zips_per_repo = 1;
     int idle_build_keep_days = 14;     // 0 = never auto-prune idle src/.../build/
     int ccache_max_gb = 5;             // 0 = don't manage CCACHE_DIR / MAXSIZE
+    // Parallel compile jobs for a local build (generate's tool build and the
+    // game's cmake --build). 0 = automatic: half the logical CPUs, at least 1.
+    int build_jobs = 0;
     // Hub UI scale. 0 = follow the display (Windows "Scale and layout", KDE/GNOME
     // fractional scaling, macOS backing scale); a value pins it. Clamped to
     // [0.5, 4.0] when non-zero.
@@ -151,6 +154,10 @@ struct AppConfig {
     // Empty when saves_root is unset.
     fs::path saves_dir_for_platform(const std::string& platform, bool create = false) const;
 };
+
+// AppConfig::build_jobs resolved: the configured count, or half the logical
+// CPUs (at least 1) when it is 0.
+int effective_build_jobs(int configured);
 
 // One configured folder and the platform it is listed for.
 struct PlatformFolderRef {

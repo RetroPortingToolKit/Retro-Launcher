@@ -4,6 +4,7 @@
 #include "retcomm/core_titles.hpp"
 #include "hub/hub_boxart.hpp"
 #include "hub/hub_import.hpp"
+#include "hub/hub_parallel.hpp"
 
 #include "retcomm/build.hpp"
 #include "retcomm/cache_gc.hpp"
@@ -24,6 +25,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstring>
 #include <fstream>
@@ -527,7 +529,7 @@ void HubModel::refresh_rows(bool check_updates, bool force_github_tags) {
         if (!t.rom_identity.filenames.empty())
             row.suggested_rom = t.rom_identity.filenames.front();
 
-        row.author = t.github_owner();
+        row.author = t.display_author();
         row.github_url = t.github_source_url();
         row.author_notes = t.author_notes;
 
@@ -848,47 +850,77 @@ void HubModel::refresh_rows(bool check_updates, bool force_github_tags) {
     }
 }
 
+// Parallel cover downloads: enough to hide per-request latency, few enough to
+// stay polite to the Libretro and GitHub hosts. RomM keeps one request at a
+// time, as before.
+constexpr size_t kBoxartFetchWorkers = 8;
+
 void HubModel::fetch_boxart_for_catalog(bool force) {
-    const char* src = active_boxart_source(cfg);
+    // One copy for the whole run: the workers read it, never the live cfg.
+    const AppConfig fetch_cfg = cfg;
+    const char* src = active_boxart_source(fetch_cfg);
     set_status(std::string(force ? "Resyncing boxart (" : "Fetching boxart (") + src + ")…");
     append_log(std::string("Boxart: source=") + src +
-               (cfg.romm.sync_boxart ? (" @ " + cfg.romm.base_url) : "") +
-               (cfg.prefer_local_boxart ? " (prefer local)" : "") +
+               (fetch_cfg.romm.sync_boxart ? (" @ " + fetch_cfg.romm.base_url) : "") +
+               (fetch_cfg.prefer_local_boxart ? " (prefer local)" : "") +
                (force ? " (force resync)" : ""));
     if (force) {
-        clear_boxart_cache(paths, cfg);
-        append_log(std::string("Boxart: cleared cache ") + boxart_cache_dir(paths, cfg).string());
+        clear_boxart_cache(paths, fetch_cfg);
+        append_log(std::string("Boxart: cleared cache ") +
+                   boxart_cache_dir(paths, fetch_cfg).string());
     }
-    size_t fetched = 0, skipped = 0, failed = 0;
+    // Covers are independent downloads (one cache file per title id), so a few
+    // run at once; each one shows on its card as soon as it lands.
+    http_global_init();
+    boxart_cancel.store(false);
+    std::atomic<size_t> fetched{0}, skipped{0}, failed{0}, done{0};
     const size_t total = catalog.titles.size();
-    size_t i = 0;
-    for (const auto& t : catalog.titles) {
-        ++i;
-        const fs::path rom = library.preferred_rom(t.id);
-        const std::string suggested =
-            t.rom_identity.filenames.empty() ? "" : t.rom_identity.filenames.front();
-        {
-            std::ostringstream st;
-            st << "Boxart (" << src << "): " << i << "/" << total << " — " << t.name;
-            set_status(st.str());
-        }
-        auto fr = ensure_remote_boxart(paths, cfg, t, rom, suggested, force);
-        if (fr.ok) {
+    auto note_miss = [&](size_t n, const std::string& id, const std::string& why) {
+        const size_t f = ++failed;
+        if (should_log_progress(n, total, 5) || f <= 8) append_log("Boxart miss " + id + ": " + why);
+    };
+    const size_t workers = fetch_cfg.romm.sync_boxart ? 1 : kBoxartFetchWorkers;
+    const auto pr = retcomm::hub::parallel_for_index(
+        total, workers,
+        [&](size_t idx) {
+            const auto& t = catalog.titles[idx];
+            const fs::path rom = library.preferred_rom(t.id);
+            const std::string suggested =
+                t.rom_identity.filenames.empty() ? "" : t.rom_identity.filenames.front();
+            auto fr = ensure_remote_boxart(paths, fetch_cfg, t, rom, suggested, force);
+            const size_t n = ++done;
+            {
+                std::ostringstream st;
+                st << "Boxart (" << src << "): " << n << "/" << total << " — " << t.name;
+                set_status(st.str());
+            }
+            if (!fr.ok) {
+                note_miss(n, t.id, fr.message);
+                return;
+            }
             if (fr.source == "local" || fr.source == "cache" || fr.message == "already present")
                 ++skipped;
             else {
                 ++fetched;
                 append_log("Boxart [" + fr.source + "] " + t.id + ": " + fr.message);
             }
-        } else {
-            ++failed;
-            if (should_log_progress(i, total, 5) || failed <= 8)
-                append_log("Boxart miss " + t.id + ": " + fr.message);
-        }
-    }
+            if (!fr.path.empty()) {
+                std::lock_guard<std::mutex> lock(mu);
+                for (auto& row : rows)
+                    if (row.id == t.id) row.boxart_path = fr.path.string();
+            }
+        },
+        &boxart_cancel,
+        [&](size_t idx, const std::string& what) {
+            // A throw inside one fetch counts as that title's miss.
+            note_miss(++done, catalog.titles[idx].id, what);
+        });
+    if (!pr.start_error.empty())
+        append_log("Boxart: could not start all workers (" + pr.start_error + "); continued with fewer");
     std::ostringstream oss;
-    oss << "Boxart: fetched " << fetched << ", already had " << skipped << ", missed " << failed
-        << " (" << src << ")";
+    oss << "Boxart: fetched " << fetched << ", already had " << skipped << ", missed " << failed;
+    if (pr.not_started > 0) oss << ", not started " << pr.not_started;
+    oss << " (" << src << ")";
     append_log(oss.str());
     set_status(oss.str());
 }
@@ -1553,9 +1585,12 @@ bool HubModel::start_job(HubJob j, const std::string& title_id, bool force_boxar
                     const fs::path rom = library.preferred_rom(title_id);
                     const bool no_rom = rom.empty() || !fs::is_regular_file(rom, rom_ec);
                     if (no_rom) {
-                        std::lock_guard<std::mutex> lock(mu);
-                        missing_rom_prompt_id = title_id;
-                        show_missing_rom_prompt = true;
+                        {
+                            std::lock_guard<std::mutex> lock(mu);
+                            missing_rom_prompt_id = title_id;
+                            show_missing_rom_prompt = true;
+                        }
+                        // set_status takes mu itself (non-recursive mutex).
                         set_status("ROM required to build — scan or download from RomM");
                         break;
                     }
@@ -3042,6 +3077,7 @@ void HubModel::open_settings() {
     settings.keep_release_zips_per_repo = cfg.keep_release_zips_per_repo;
     settings.idle_build_keep_days = cfg.idle_build_keep_days;
     settings.ccache_max_gb = cfg.ccache_max_gb;
+    settings.build_jobs = cfg.build_jobs;
     settings.install_roots.clear();
     settings.default_install_root_index = 0;
     {
@@ -3090,6 +3126,7 @@ void HubModel::open_setup() {
     settings.keep_release_zips_per_repo = cfg.keep_release_zips_per_repo;
     settings.idle_build_keep_days = cfg.idle_build_keep_days;
     settings.ccache_max_gb = cfg.ccache_max_gb;
+    settings.build_jobs = cfg.build_jobs;
     settings.platform_folders.clear();
     // The wizard does not show them: not edited, so a save keeps them.
     settings.system_folders = system_folders_from_config(cfg);
@@ -3827,6 +3864,7 @@ bool HubModel::save_settings(std::string* error) {
     next.keep_release_zips_per_repo = settings.keep_release_zips_per_repo;
     next.idle_build_keep_days = settings.idle_build_keep_days;
     next.ccache_max_gb = settings.ccache_max_gb;
+    next.build_jobs = std::max(0, settings.build_jobs);
     next.install_roots.clear();
     next.default_install_root.clear();
     for (int i = 0; i < static_cast<int>(settings.install_roots.size()); ++i) {
@@ -3883,6 +3921,7 @@ bool HubModel::save_settings(std::string* error) {
     settings.keep_release_zips_per_repo = cfg.keep_release_zips_per_repo;
     settings.idle_build_keep_days = cfg.idle_build_keep_days;
     settings.ccache_max_gb = cfg.ccache_max_gb;
+    settings.build_jobs = cfg.build_jobs;
     settings.system_folders = system_folders_from_config(cfg);
     settings.dirty = false;
     set_status("Saved library settings");

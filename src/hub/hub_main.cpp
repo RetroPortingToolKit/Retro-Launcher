@@ -5165,6 +5165,11 @@ void draw_settings_panel(HubModel& hub, const Theme& th, SDL_Window* window) {
             if (hub.settings.ccache_max_gb < 0) hub.settings.ccache_max_gb = 0;
             hub.settings.dirty = true;
         }
+        ImGui::SetNextItemWidth(120);
+        if (ImGui::InputInt("Build jobs (0 = auto)", &hub.settings.build_jobs)) {
+            if (hub.settings.build_jobs < 0) hub.settings.build_jobs = 0;
+            hub.settings.dirty = true;
+        }
 
         ImGui::Dummy(ImVec2(0, 6));
         {
@@ -15459,6 +15464,12 @@ void draw_shell_library_settings(HubModel& hub, const Theme& th, SDL_Window* win
             stepper("ke", "Orphan engine pins to keep", &st.keep_orphan_engine_pins, 0, 50, "Pins no title references.");
             stepper("kd", "Days to keep idle build folders", &st.idle_build_keep_days, 0, 365, "Idle longer is pruned.");
             stepper("kc", "ccache size limit (GiB)", &st.ccache_max_gb, 0, 200, "0 turns the cap off.");
+            {
+                const std::string jobs_desc =
+                    "Compilers run at once during a local build. 0 = automatic (" +
+                    std::to_string(retcomm::effective_build_jobs(0)) + " on this PC, half its CPU threads).";
+                stepper("kj", "Build jobs", &st.build_jobs, 0, 256, jobs_desc.c_str());
+            }
             if (overlay_action_row(m, "prune", "Prune shared caches now", "Run",
                                    "The same pruning as after a build. Never deletes Play binaries or generated game C.", !busy))
                 hub.start_job(HubJob::CleanupSharedCaches);
@@ -20369,6 +20380,8 @@ int main(int argc, char** argv) {
     // Self-update / hard-reset apply scripts wait on this PID. Prefer a fast
     // exit over a graceful join that can hang on prefetch/launch workers and
     // leave the apply bat stuck until timeout.
+    // A running cover fetch claims no new titles; the ones in flight finish.
+    hub.boxart_cancel.store(true);
     if (hub.request_exit.load()) {
         hub.cancel_prefetch_updates();
         if (hub.prefetch_worker.joinable()) hub.prefetch_worker.detach();

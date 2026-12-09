@@ -572,10 +572,21 @@ if(RETCOMM_HAVE_SDL3 AND RETCOMM_IMGUI_READY)
         target_link_libraries(retro-hub-netplay-options-test PRIVATE retcomm_core retro_corelink
             ${RETCOMM_HUB_SDL_TARGET})
         add_test(NAME netplay_options COMMAND retro-hub-netplay-options-test)
+        # Settings → Build jobs (AppConfig::build_jobs, effective_build_jobs).
+        add_executable(retcomm-config-build-jobs-test tests/config_build_jobs_test.cpp)
+        target_link_libraries(retcomm-config-build-jobs-test PRIVATE retcomm_core)
+        add_test(NAME config_build_jobs COMMAND retcomm-config-build-jobs-test
+            ${CMAKE_CURRENT_BINARY_DIR}/config_build_jobs_test.d)
         # Libretro box-art hosts (hub_boxart_urls.hpp): primary, then GitHub.
         add_executable(retro-hub-boxart-urls-test tests/hub_boxart_urls_test.cpp)
         target_include_directories(retro-hub-boxart-urls-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         add_test(NAME hub_boxart_urls COMMAND retro-hub-boxart-urls-test)
+        # parallel_for_index (hub_parallel.hpp): parallel cover fetch workers.
+        add_executable(retro-hub-parallel-test tests/hub_parallel_test.cpp)
+        target_include_directories(retro-hub-parallel-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        find_package(Threads REQUIRED)
+        target_link_libraries(retro-hub-parallel-test PRIVATE Threads::Threads)
+        add_test(NAME hub_parallel COMMAND retro-hub-parallel-test)
         # Romhack bases (romhacks.hpp): what the Base picker lists, a base's save
         # dir, and a mod's standing on a base.
         add_executable(retro-hub-romhack-test tests/hub_romhack_test.cpp)
@@ -605,6 +616,10 @@ if(RETCOMM_HAVE_SDL3 AND RETCOMM_IMGUI_READY)
             ${CMAKE_CURRENT_BINARY_DIR}/hub_vru_test.d)
         # Title-app mode's windowless half: title.json, the data dir beside
         # the app, the ROM checks, mods.toml in the state dir.
+        add_executable(retcomm-catalog-author-test tests/catalog_author_test.cpp)
+        target_link_libraries(retcomm-catalog-author-test PRIVATE retcomm_core)
+        add_test(NAME catalog_author COMMAND retcomm-catalog-author-test
+            ${CMAKE_CURRENT_BINARY_DIR}/catalog_author_test.d)
         add_executable(retro-hub-title-test tests/hub_title_test.cpp src/hub/hub_title.cpp)
         target_include_directories(retro-hub-title-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_link_libraries(retro-hub-title-test PRIVATE retcomm_core retro_corelink)

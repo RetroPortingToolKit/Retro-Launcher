@@ -263,7 +263,7 @@ struct TitleRow {
     // title app's data dir (its payload is read-only).
     std::string mods_state_dir;
     std::string runtime; // "native" | "wine"
-    std::string author;        // GitHub owner from release.github
+    std::string author;        // Catalog author, else the GitHub owner from release.github
     std::string github_url;    // source repo URL
     std::string author_notes;  // Optional message from the recomp/decomp author
     std::string boxart_path;   // local cover image when found
@@ -439,6 +439,7 @@ struct SettingsDraft {
     int keep_release_zips_per_repo = 1;
     int idle_build_keep_days = 14;
     int ccache_max_gb = 5;
+    int build_jobs = 0; // 0 = automatic
     float ui_scale = 0.f; // 0 = follow the display; applied live, Save persists
     std::vector<PlatformFolderEdit> platform_folders;
     std::vector<InstallRootEdit> install_roots;
@@ -681,6 +682,7 @@ struct HubModel {
     // Background release-zip prefetch (separate from job_running so Update still works).
     std::atomic<bool> prefetch_running{false};
     std::atomic<bool> prefetch_cancel{false}; // SelfUpdate / exit: stop between titles
+    std::atomic<bool> boxart_cancel{false};   // exit: cover fetch claims no new titles
     std::thread prefetch_worker;
     // Set by Install/Update/GenerateRebuild when skip_cache_gc; drained when the
     // main worker is idle and the queue is empty (out-of-process prune preferred).
