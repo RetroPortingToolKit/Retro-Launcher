@@ -1104,6 +1104,118 @@ int HubModel::queue_all_updates() {
     return n;
 }
 
+void HubModel::refresh_ready_games() {
+    ready_games = {};
+    std::vector<TitleRow> snap;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        snap = rows;
+    }
+    for (const auto& r : snap) {
+        if (r.installed || !r.has_rom) continue;
+        const Title* t = catalog.find(r.id);
+        if (!t || (!t->build.enabled && !t->supports_prebuilt_install())) continue;
+        std::error_code ec;
+        if (r.rom_path.empty() || !fs::is_regular_file(r.rom_path, ec)) {
+            ready_games.left_out.emplace_back(r.name, "its ROM file is missing; scan again");
+            continue;
+        }
+        if (r.needs_bios && !r.has_bios && !r.supports_openbios) {
+            ready_games.left_out.emplace_back(r.name, "needs a BIOS");
+            continue;
+        }
+        // Install would move or clear existing data; leave that to the title's page.
+        const InstallPlan any = inspect_install_any(paths, cfg, *t);
+        if (r.install_dir_present || r.has_preserved_state || any.installed ||
+            any.install_dir_present || any.has_preserved_state) {
+            ready_games.left_out.emplace_back(r.name, "has data in an install folder; install it from its page");
+            continue;
+        }
+        ready_games.games.push_back({r.id, r.name, r.platform});
+    }
+    std::sort(ready_games.games.begin(), ready_games.games.end(),
+              [](const ReadyGame& a, const ReadyGame& b) { return a.name < b.name; });
+    ready_selected.assign(ready_games.games.size(), 1);
+}
+
+int HubModel::queue_install_batch(const std::vector<std::string>& ids, const fs::path& apps_dir) {
+    retcomm::hub::InstallBatch b;
+    std::vector<std::string> to_queue;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        b.id = next_install_batch_id++;
+        b.apps_dir = apps_dir;
+        auto busy = [&](const std::string& id) {
+            if (job_running.load() && job_title_id == id) return true;
+            for (const auto& q : job_queue)
+                if (q.title_id == id && hub_job_is_queueable(q.job)) return true;
+            return false;
+        };
+        to_queue = retcomm::hub::plan_batch_members(b, ids, busy);
+        if (b.members.empty()) return 0;
+        for (const auto& id : to_queue) {
+            QueuedHubJob item;
+            item.job = HubJob::Install;
+            item.title_id = id;
+            item.apps_dir = apps_dir;
+            item.batch_id = b.id;
+            job_queue.push_back(std::move(item));
+        }
+        install_batches.push_back(b);
+    }
+    append_log("Install ready games: queued " + std::to_string(to_queue.size()) + " of " +
+               std::to_string(b.members.size()) + " into " + apps_dir.string());
+    if (!job_running.load()) start_next_queued_job();
+    set_status("Queued " + std::to_string(to_queue.size()) + " install(s)");
+    if (to_queue.empty()) finish_batch_member(b.id, {}, retcomm::hub::BatchState::NotAdded, {});
+    return b.id;
+}
+
+void HubModel::cancel_install_batch(int batch_id) {
+    size_t n = 0;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        const auto removed = retcomm::hub::remove_batch_jobs(job_queue, batch_id);
+        n = removed.size();
+        for (auto& b : install_batches)
+            if (b.id == batch_id)
+                for (const auto& id : removed) b.set(id, retcomm::hub::BatchState::Cancelled, "cancelled");
+    }
+    append_log("Install ready games: cancelled " + std::to_string(n) + " waiting install(s)");
+    // When nothing of the batch is running, this was its last change.
+    finish_batch_member(batch_id, {}, retcomm::hub::BatchState::Cancelled, {});
+}
+
+void HubModel::dismiss_install_batch(int batch_id) {
+    std::lock_guard<std::mutex> lock(mu);
+    install_batches.erase(std::remove_if(install_batches.begin(), install_batches.end(),
+                                         [&](const retcomm::hub::InstallBatch& b) {
+                                             return b.id == batch_id && b.finished();
+                                         }),
+                          install_batches.end());
+}
+
+std::vector<retcomm::hub::InstallBatch> HubModel::install_batches_snapshot() const {
+    std::lock_guard<std::mutex> lock(mu);
+    return install_batches;
+}
+
+void HubModel::finish_batch_member(int batch_id, const std::string& title_id,
+                                   retcomm::hub::BatchState state, const std::string& reason) {
+    std::string summary;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        for (auto& b : install_batches) {
+            if (b.id != batch_id) continue;
+            if (!title_id.empty()) b.set(title_id, state, reason);
+            if (b.finished()) summary = b.summary();
+        }
+    }
+    if (summary.empty()) return;
+    append_log("Install ready games done: " + summary);
+    show_toast("Install ready games done: " + summary);
+}
+
 bool HubModel::start_next_queued_job() {
     if (job_running.load()) return false;
     QueuedHubJob next;
@@ -1114,6 +1226,9 @@ bool HubModel::start_next_queued_job() {
         job_queue.pop_front();
         // Restore per-job options so start_job / the worker see them.
         job_apps_dir = next.apps_dir;
+        job_batch_id = next.batch_id;
+        for (auto& b : install_batches)
+            if (b.id == next.batch_id) b.set(next.title_id, retcomm::hub::BatchState::Running);
         if (hub_job_is_scan(next.job)) {
             scans_platform_filter = next.platform_filter;
             job_prefetch_catalog = next.prefetch_catalog;
@@ -1124,6 +1239,9 @@ bool HubModel::start_next_queued_job() {
         return true;
     std::lock_guard<std::mutex> lock(mu);
     job_queue.push_front(next);
+    job_batch_id = 0;
+    for (auto& b : install_batches)
+        if (b.id == next.batch_id) b.set(next.title_id, retcomm::hub::BatchState::Waiting);
     return false;
 }
 
@@ -1367,6 +1485,19 @@ bool HubModel::start_job(HubJob j, const std::string& title_id, bool force_boxar
     job_fetch_romm_first = fetch_romm_first;
 
     worker = std::thread([this, j, title_id, force_boxart, fetch_romm_first] {
+        // "Install ready games": this job's batch (0 = none) and its outcome.
+        // Inside a batch no modal is raised; every exit records why.
+        int batch = 0;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            batch = job_batch_id;
+        }
+        retcomm::hub::BatchState batch_state = retcomm::hub::BatchState::Failed;
+        std::string batch_reason = "did not finish";
+        auto batch_end = [&](retcomm::hub::BatchState s, std::string why) {
+            batch_state = s;
+            batch_reason = std::move(why);
+        };
         try {
             ensure_dirs(paths);
             cfg = load_app_config(paths.config_path);
@@ -1460,6 +1591,7 @@ bool HubModel::start_job(HubJob j, const std::string& title_id, bool force_boxar
                 const auto* t = find_title();
                 if (!t) {
                     append_log("unknown title: " + title_id);
+                    batch_end(retcomm::hub::BatchState::Failed, "not in the catalog");
                     break;
                 }
                 // install_title_auto builds whenever a local recipe exists unless
@@ -1487,22 +1619,24 @@ bool HubModel::start_job(HubJob j, const std::string& title_id, bool force_boxar
                             append_log("Removed " + std::to_string(pr.removed_files) +
                                        " missing file(s) from library DB");
                         }
-                        {
+                        if (batch == 0) {
                             std::lock_guard<std::mutex> lock(mu);
                             missing_rom_prompt_id = title_id;
                             show_missing_rom_prompt = true;
                         }
                         set_status("ROM missing from disk — scan or download from RomM");
+                        batch_end(retcomm::hub::BatchState::Failed, "ROM missing");
                         break;
                     }
                     if (fetch_romm_first) {
                         if (!ensure_rom_via_romm(*t)) {
-                            {
+                            if (batch == 0) {
                                 std::lock_guard<std::mutex> lock(mu);
                                 missing_rom_prompt_id = title_id;
                                 show_missing_rom_prompt = true;
                             }
                             set_status("RomM ROM failed — rescan library or try again");
+                            batch_end(retcomm::hub::BatchState::Failed, "RomM download failed");
                             break;
                         }
                     }
@@ -1534,12 +1668,20 @@ bool HubModel::start_job(HubJob j, const std::string& title_id, bool force_boxar
                             fs::equivalent(elsewhere.install_root.parent_path(), opts.apps_dir,
                                            eq_ec) ||
                             elsewhere.install_root.parent_path() == opts.apps_dir;
+                        if (batch != 0) {
+                            // Data appeared after the list was made: touch nothing.
+                            append_log("Install ready games: skipped " + title_id +
+                                       " — it has data in " + elsewhere.install_root.string());
+                            batch_end(retcomm::hub::BatchState::Skipped, "data in an install folder");
+                            break;
+                        }
                         if (!same_root) {
                             set_status("Moving install data for " + title_id + "…");
                             auto mr = move_title_install(paths, cfg, *t, opts.apps_dir);
                             append_log(mr.message);
                             if (!mr.ok) {
                                 set_status("Install failed: could not move existing data");
+                                batch_end(retcomm::hub::BatchState::Failed, "could not move existing data");
                                 break;
                             }
                         }
@@ -1562,6 +1704,7 @@ bool HubModel::start_job(HubJob j, const std::string& title_id, bool force_boxar
                         append_log(ur.message);
                         if (!ur.ok) {
                             set_status("Reinstall failed: could not clear game data");
+                            batch_end(retcomm::hub::BatchState::Failed, "could not clear game data");
                             break;
                         }
                         opts.force = true;
@@ -1585,13 +1728,14 @@ bool HubModel::start_job(HubJob j, const std::string& title_id, bool force_boxar
                     const fs::path rom = library.preferred_rom(title_id);
                     const bool no_rom = rom.empty() || !fs::is_regular_file(rom, rom_ec);
                     if (no_rom) {
-                        {
+                        if (batch == 0) {
                             std::lock_guard<std::mutex> lock(mu);
                             missing_rom_prompt_id = title_id;
                             show_missing_rom_prompt = true;
                         }
                         // set_status takes mu itself (non-recursive mutex).
                         set_status("ROM required to build — scan or download from RomM");
+                        batch_end(retcomm::hub::BatchState::Failed, "ROM missing");
                         break;
                     }
                 }
@@ -1608,6 +1752,10 @@ bool HubModel::start_job(HubJob j, const std::string& title_id, bool force_boxar
                     }
                 }
                 set_status(r.ok ? ("Installed " + title_id) : ("Install failed: " + title_id));
+                if (r.ok)
+                    batch_end(retcomm::hub::BatchState::Installed, {});
+                else
+                    batch_end(retcomm::hub::BatchState::Failed, r.message.substr(0, r.message.find('\n')));
                 break;
             }
             case HubJob::Update: {
@@ -2833,6 +2981,12 @@ bool HubModel::start_job(HubJob j, const std::string& title_id, bool force_boxar
         } catch (const std::exception& e) {
             append_log(std::string("error: ") + e.what());
             set_status("Error");
+            batch_end(retcomm::hub::BatchState::Failed, std::string("error: ") + e.what());
+        }
+        if (batch != 0) finish_batch_member(batch, title_id, batch_state, batch_reason);
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            job_batch_id = 0;
         }
         job_running = false;
         job = HubJob::None;

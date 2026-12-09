@@ -16,6 +16,7 @@
 #include "retcomm/self_update.hpp"
 #include "retcomm/steam_shortcut.hpp"
 #include "retcomm/texture_packs.hpp"
+#include "hub/hub_batch.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -150,6 +151,8 @@ struct QueuedHubJob {
     // Scan/Purge: platform scope at enqueue time (empty = all platforms).
     std::string platform_filter;
     bool prefetch_catalog = false;
+    // Install batch this job belongs to ("Install ready games"); 0 = none.
+    int batch_id = 0;
 };
 
 // ROM / BIOS / RomM library index scans — mutually exclusive with install jobs.
@@ -833,6 +836,31 @@ struct HubModel {
     // first when the worker is idle.
     int queue_all_updates();
 
+    // "Install ready games": titles with a matched ROM file and no install,
+    // and the ones left out with the reason. UI thread only.
+    struct ReadyGame {
+        std::string id, name, platform;
+    };
+    struct ReadyGames {
+        std::vector<ReadyGame> games;
+        std::vector<std::pair<std::string, std::string>> left_out; // name, reason
+    };
+    ReadyGames ready_games;
+    std::vector<char> ready_selected; // parallel to ready_games.games
+    int ready_root_index = 0;         // into effective_install_roots
+    void refresh_ready_games();
+    // Queues one Install per id into apps_dir as a new batch; returns its id
+    // (0 when nothing was queued). Ids already queued or running are kept as
+    // "not added" members.
+    int queue_install_batch(const std::vector<std::string>& ids, const fs::path& apps_dir);
+    // Removes the batch's waiting members from the queue; the running one ends normally.
+    void cancel_install_batch(int batch_id);
+    void dismiss_install_batch(int batch_id);
+    std::vector<retcomm::hub::InstallBatch> install_batches_snapshot() const;
+    // Records a member's outcome; logs the summary when its batch finishes.
+    void finish_batch_member(int batch_id, const std::string& title_id,
+                             retcomm::hub::BatchState state, const std::string& reason);
+
     // The titles last played, newest first (the overlay Home screen's "Recently
     // played"). Kept in <data dir>/recent.json; read on first use.
     std::vector<std::string> recent_titles(); // ids; loads the file once
@@ -874,6 +902,10 @@ struct HubModel {
     fs::path install_root_prompt_from_apps;
     // Apps root for the next Install/Update/Move job (empty → default / existing).
     fs::path job_apps_dir;
+    // Install batch of the running job (0 = none). Under mu.
+    int job_batch_id = 0;
+    std::vector<retcomm::hub::InstallBatch> install_batches; // under mu
+    int next_install_batch_id = 1;                           // under mu
     // Start Install: may open install-root chooser. Returns true if job started
     // (or ROM prompt shown); false if waiting on install-root modal.
     bool begin_install(const std::string& title_id);
