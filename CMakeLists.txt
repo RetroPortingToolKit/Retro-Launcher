@@ -569,6 +569,12 @@ if(RETCOMM_HAVE_SDL3 AND RETCOMM_IMGUI_READY)
         add_executable(retro-hub-boxart-urls-test tests/hub_boxart_urls_test.cpp)
         target_include_directories(retro-hub-boxart-urls-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         add_test(NAME hub_boxart_urls COMMAND retro-hub-boxart-urls-test)
+        # parallel_for_index (hub_parallel.hpp): parallel cover fetch workers.
+        add_executable(retro-hub-parallel-test tests/hub_parallel_test.cpp)
+        target_include_directories(retro-hub-parallel-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        find_package(Threads REQUIRED)
+        target_link_libraries(retro-hub-parallel-test PRIVATE Threads::Threads)
+        add_test(NAME hub_parallel COMMAND retro-hub-parallel-test)
         # Romhack bases (romhacks.hpp): what the Base picker lists, a base's save
         # dir, and a mod's standing on a base.
         add_executable(retro-hub-romhack-test tests/hub_romhack_test.cpp)
