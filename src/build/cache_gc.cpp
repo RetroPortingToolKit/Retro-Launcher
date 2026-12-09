@@ -251,7 +251,10 @@ void gc_versioned_pack_dir(const fs::path& pack_base, int keep_n, const char* ki
 
     for (const auto& v : versions) {
         if (keep.count(v)) continue;
-        if (pinned && pinned->count(v.filename().string())) continue;
+        // A harvested SDK folder is "<tag>@<engine pin>"; installs record the tag.
+        const std::string vname = v.filename().string();
+        if (pinned && (pinned->count(vname) || pinned->count(vname.substr(0, vname.find('@')))))
+            continue;
         if (remove_path_accounting(v, r, kind)) ++(*counter);
     }
 }
