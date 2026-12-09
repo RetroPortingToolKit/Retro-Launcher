@@ -49,6 +49,8 @@ using nlohmann::json;
 
 std::string resolve_generate_engine(const Title& title);
 std::string sanitize_tag(std::string tag);
+fs::path harvested_sdk_dir(const Paths& paths, const Title& title, const fs::path& src_root,
+                           const std::string& pack_id, const std::string& tag);
 std::string path_rel_key(const fs::path& base, const fs::path& p);
 void add_rel_with_parents(std::set<std::string>& out, const std::string& rel);
 bool rel_under_prefix(const std::string& rel, const std::string& prefix);
@@ -1498,8 +1500,7 @@ PackEnsureResult harvest_embedded_sdk(const Paths& paths, const Title& title,
     }
 
     ensure_dirs(paths);
-    const std::string safe = sanitize_tag(tag.empty() ? "embedded" : tag);
-    const fs::path dest = paths.sdks_dir / pack_id / safe;
+    const fs::path dest = harvested_sdk_dir(paths, title, src_root, pack_id, tag);
     /* Content-aware overlay (no wipe) so identical emitters keep mtimes. */
     fs::create_directories(dest, ec);
     if (ec) {
@@ -1712,6 +1713,20 @@ std::string resolve_engine_pin(const std::string& name, const fs::path& project_
     pin = content_engine_pin(name, eng);
     if (!pin.empty()) return pin;
     return "unknown";
+}
+
+// sdks/<pack>/<tag>@<engine pin>: the pin comes from the kit's own embedded
+// engine tree, so two kits with one release tag and different engines get
+// separate slots. Works after the emitters are pruned from src/ (the pin reads
+// framework_pins.txt, the engine cache marker, or engine files that stay).
+fs::path harvested_sdk_dir(const Paths& paths, const Title& title, const fs::path& src_root,
+                           const std::string& pack_id, const std::string& tag) {
+    const std::string engine = resolve_generate_engine(title);
+    std::error_code ec;
+    fs::path eng = src_root / engine;
+    std::string pin;
+    if (fs::is_directory(eng, ec)) pin = resolve_engine_pin(engine, src_root, eng);
+    return paths.sdks_dir / pack_id / harvested_sdk_slot_name(tag, pin);
 }
 
 bool path_is_dir_link(const fs::path& p) {
@@ -3809,6 +3824,14 @@ std::string first_digest(const std::vector<std::string>& v) {
 
 } // namespace
 
+std::string harvested_sdk_slot_name(const std::string& tag, const std::string& engine_pin) {
+    std::string slot = sanitize_tag(tag.empty() ? "embedded" : tag);
+    if (engine_pin.empty() || engine_pin == "unknown") return slot;
+    // 12 hex digits name a commit or a content id well enough and keep paths short.
+    std::string pin = engine_pin.rfind("c-", 0) == 0 ? engine_pin.substr(0, 14) : engine_pin.substr(0, 12);
+    return slot + "@" + sanitize_tag(pin);
+}
+
 PackEnsureResult ensure_pack(const Paths& paths, const TitleBuildPack& pack, bool toolchain,
                              const fs::path& override_dir, BuildProgressFn on_progress,
                              bool force) {
@@ -4462,8 +4485,7 @@ InstallResult build_title(const Paths& paths_in, const Title& title, const Build
     } else {
         const std::string pack_id =
             title.build.sdk.id.empty() ? "psxrecomp-tools" : title.build.sdk.id;
-        const fs::path cached_sdk =
-            paths.sdks_dir / pack_id / sanitize_tag(src.tag.empty() ? "embedded" : src.tag);
+        const fs::path cached_sdk = harvested_sdk_dir(paths, title, src.root, pack_id, src.tag);
         auto cached_sdk_complete = [&](const fs::path& root) -> bool {
             if (find_sdk_cli(root).empty()) return false;
             if (resolve_generate_engine(title) != "psxrecomp") return true;

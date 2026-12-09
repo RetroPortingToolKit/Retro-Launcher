@@ -603,6 +603,10 @@ if(RETCOMM_HAVE_SDL3 AND RETCOMM_IMGUI_READY)
         target_link_libraries(retcomm-config-build-jobs-test PRIVATE retcomm_core)
         add_test(NAME config_build_jobs COMMAND retcomm-config-build-jobs-test
             ${CMAKE_CURRENT_BINARY_DIR}/config_build_jobs_test.d)
+        # Harvested SDK cache folder (build.hpp harvested_sdk_slot_name): tag + engine pin.
+        add_executable(retcomm-sdk-slot-test tests/sdk_slot_test.cpp)
+        target_link_libraries(retcomm-sdk-slot-test PRIVATE retcomm_core)
+        add_test(NAME sdk_slot COMMAND retcomm-sdk-slot-test)
         # Libretro box-art hosts (hub_boxart_urls.hpp): primary, then GitHub.
         add_executable(retro-hub-boxart-urls-test tests/hub_boxart_urls_test.cpp)
         target_include_directories(retro-hub-boxart-urls-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

@@ -104,6 +104,12 @@ PackEnsureResult ensure_source_tree(const Paths& paths, const Title& title,
                                     const std::string& hint_latest_tag = {},
                                     const fs::path& engines_dir = {});
 
+// Folder name of a harvested SDK under sdks/<pack>/: the source tag plus a short
+// engine pin ("v0.1.1@4f2a9c1b0e3d"), so kits that share a release tag but embed
+// different engine commits never reuse each other's emitters. An empty or
+// "unknown" pin keeps the bare tag.
+std::string harvested_sdk_slot_name(const std::string& tag, const std::string& engine_pin);
+
 // Local generate + cmake + stage into releases/build-<ref>/ + install.json.
 InstallResult build_title(const Paths& paths, const Title& title, const BuildOptions& opts = {});
 
