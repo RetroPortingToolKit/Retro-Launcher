@@ -71,6 +71,7 @@ BiosFile file_from_json(const json& j) {
     f.sha256 = j.value("sha256", "");
     f.title_id = j.value("title_id", "");
     f.matched_by = j.value("matched_by", "");
+    f.origin = j.value("origin", "");
     return f;
 }
 
@@ -85,7 +86,8 @@ json file_to_json(const BiosFile& f) {
                 {"sha1", f.sha1},
                 {"sha256", f.sha256},
                 {"title_id", f.title_id},
-                {"matched_by", f.matched_by}};
+                {"matched_by", f.matched_by},
+                {"origin", f.origin}};
 }
 
 struct PlatformBiosNeed {
@@ -317,8 +319,14 @@ bool save_bios_index(const fs::path& path, const BiosIndex& index) {
     return static_cast<bool>(out);
 }
 
-BiosScanResult scan_bios_roots(const Catalog& catalog, const AppConfig& cfg,
-                               const std::vector<fs::path>& roots, const BiosScanOptions& opts) {
+namespace {
+
+// Roots walked flat and by platform subfolder, plus `listed` (platform ->
+// folders walked as that platform's own folder). Every file gets `origin`.
+BiosScanResult scan_bios_walks(const Catalog& catalog, const AppConfig& cfg,
+                               const std::vector<fs::path>& roots,
+                               const std::map<std::string, std::vector<fs::path>>& listed,
+                               const BiosScanOptions& opts, const char* origin) {
     BiosScanResult result;
     const auto needs = collect_needs(catalog);
     if (needs.empty()) {
@@ -333,10 +341,6 @@ BiosScanResult scan_bios_roots(const Catalog& catalog, const AppConfig& cfg,
         const std::string key = norm_path(r);
         if (!seen_roots.insert(key).second) continue;
         result.scanned_roots.push_back(r);
-    }
-    if (result.scanned_roots.empty()) {
-        result.errors.push_back("no bios roots to scan");
-        return result;
     }
 
     // Build list of (platform, root) walks: each need scans its platform folders
@@ -371,6 +375,31 @@ BiosScanResult scan_bios_roots(const Catalog& catalog, const AppConfig& cfg,
                 walks.push_back({plat, sub});
             }
         }
+    }
+
+    // A platform's own BIOS folders, wherever they are.
+    for (const auto& [plat, dirs] : listed) {
+        if (!platform_allowed(plat)) continue;
+        for (const auto& dir : dirs) {
+            std::error_code ec;
+            if (!fs::is_directory(dir, ec)) {
+                result.errors.push_back("BIOS folder for '" + plat +
+                                        "' missing or unreadable: " + dir.string());
+                continue;
+            }
+            if (!needs.count(plat)) {
+                result.errors.push_back("BIOS folder listed for '" + plat +
+                                        "', which has no catalog title needing a BIOS");
+                continue;
+            }
+            if (!walk_keys.insert(norm_path(dir) + "|" + plat).second) continue;
+            result.scanned_roots.push_back(dir);
+            walks.push_back({plat, dir});
+        }
+    }
+    if (walks.empty()) {
+        result.errors.push_back("no bios roots to scan");
+        return result;
     }
 
     std::vector<BiosFile> candidates;
@@ -424,6 +453,7 @@ BiosScanResult scan_bios_roots(const Catalog& catalog, const AppConfig& cfg,
             BiosFile f;
             f.path = norm_path(path);
             f.platform = plat;
+            f.origin = origin;
             f.filename = path.filename().string();
             f.size = sz;
             f.mtime_sec = file_mtime_sec(path);
@@ -433,6 +463,7 @@ BiosScanResult scan_bios_roots(const Catalog& catalog, const AppConfig& cfg,
                 emit(opts, {"walk", plat.empty() ? "flat" : plat, walked, 0, path});
             }
         }
+        result.coverage.push_back({w.root, w.platform.empty() ? "*" : w.platform, !ec});
     }
 
     emit(opts, {"hash", "", 0, candidates.size(), {}});
@@ -522,11 +553,18 @@ BiosScanResult scan_bios_roots(const Catalog& catalog, const AppConfig& cfg,
     return result;
 }
 
+} // namespace
+
+BiosScanResult scan_bios_roots(const Catalog& catalog, const AppConfig& cfg,
+                               const std::vector<fs::path>& roots, const BiosScanOptions& opts) {
+    return scan_bios_walks(catalog, cfg, roots, {}, opts, kOriginExplicit);
+}
+
 BiosScanResult scan_bios_library(const Catalog& catalog, const AppConfig& cfg,
                                  const BiosScanOptions& opts) {
     std::vector<fs::path> roots;
     if (!cfg.bios_root.empty()) roots.push_back(cfg.bios_root);
-    return scan_bios_roots(catalog, cfg, roots, opts);
+    return scan_bios_walks(catalog, cfg, roots, cfg.platform_bios_dirs, opts, kOriginConfigured);
 }
 
 std::size_t rematch_bios_titles(BiosIndex& index, const Catalog& catalog) {
@@ -572,12 +610,13 @@ void merge_bios_scan_into_index(BiosIndex& index, const Catalog& catalog,
     std::unordered_set<std::string> seen;
     for (const auto& f : scan.files) seen.insert(f.path);
 
-    // Drop vanished files under scanned roots.
-    if (!scan.scanned_roots.empty()) {
+    // Drop vanished files of the platform a completed walk covered.
+    if (!scan.coverage.empty()) {
         std::vector<BiosFile> keep;
         keep.reserve(index.files.size());
         for (auto& f : index.files) {
-            if (under_any_root(f.path, scan.scanned_roots) && !seen.count(f.path)) continue;
+            if (!seen.count(f.path) && covered_by_scan(f.path, f.platform, scan.coverage))
+                continue;
             keep.push_back(std::move(f));
         }
         index.files = std::move(keep);
@@ -586,7 +625,10 @@ void merge_bios_scan_into_index(BiosIndex& index, const Catalog& catalog,
 
     for (const auto& f : scan.files) {
         if (auto* existing = index.find_path_mut(f.path)) {
+            // A row found both ways is explicit.
+            const bool explicit_row = existing->origin == kOriginExplicit;
             *existing = f;
+            if (explicit_row) existing->origin = kOriginExplicit;
         } else {
             index.files.push_back(f);
             index.by_path[f.path] = index.files.size() - 1;
@@ -597,6 +639,39 @@ void merge_bios_scan_into_index(BiosIndex& index, const Catalog& catalog,
     // Full catalog rematch from the merged file set (covers new titles that
     // share dumps already hashed in the index).
     rematch_bios_titles(index, catalog);
+}
+
+std::vector<std::string> drop_removed_bios_folder_rows(
+    BiosIndex& index, const Catalog& catalog, const std::vector<PlatformFolderRef>& removed,
+    const std::map<std::string, std::vector<fs::path>>& remaining) {
+    std::vector<std::string> dropped;
+    if (removed.empty()) return dropped;
+    std::vector<BiosFile> kept;
+    kept.reserve(index.files.size());
+    for (auto& f : index.files) {
+        bool drop = false;
+        if (f.origin == kOriginConfigured) {
+            for (const auto& ref : removed) {
+                if (ref.platform == f.platform && under_any_root(f.path, {ref.root})) {
+                    drop = true;
+                    break;
+                }
+            }
+            if (drop) {
+                const auto it = remaining.find(f.platform);
+                if (it != remaining.end() && under_any_root(f.path, it->second)) drop = false;
+            }
+        }
+        if (drop)
+            dropped.push_back(f.path);
+        else
+            kept.push_back(std::move(f));
+    }
+    if (dropped.empty()) return dropped;
+    index.files = std::move(kept);
+    index.rebuild_path_map();
+    rematch_bios_titles(index, catalog);
+    return dropped;
 }
 
 BiosPurgeMissingResult purge_missing_bios_files(BiosIndex& index, const Catalog& catalog,

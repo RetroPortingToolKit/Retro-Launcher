@@ -560,6 +560,13 @@ if(RETCOMM_HAVE_SDL3 AND RETCOMM_IMGUI_READY)
             ${RETCOMM_HUB_SDL_TARGET})
         add_test(NAME hub_core_settings COMMAND retro-hub-settings-test
             ${CMAKE_CURRENT_BINARY_DIR}/hub_core_settings_test.d)
+        # Per-system game and BIOS folders: config round trip, scan coverage,
+        # row origin, folder removal, and the removal job's queue rule.
+        add_executable(retcomm-library-folders-test tests/library_folders_test.cpp)
+        target_include_directories(retcomm-library-folders-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(retcomm-library-folders-test PRIVATE retcomm_core)
+        add_test(NAME library_folders COMMAND retcomm-library-folders-test
+            ${CMAKE_CURRENT_BINARY_DIR}/library_folders_test.d)
         add_executable(retro-hub-netplay-options-test tests/netplay_options_test.cpp)
         target_include_directories(retro-hub-netplay-options-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_link_libraries(retro-hub-netplay-options-test PRIVATE retcomm_core retro_corelink

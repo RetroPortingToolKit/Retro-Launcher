@@ -979,6 +979,8 @@ static const char* queued_hub_job_kind(HubJob j) {
         return "Full BIOS scan";
     case HubJob::PurgeMissingFiles:
         return "Clean missing";
+    case HubJob::ApplyFolderRemoval:
+        return "Folder removal";
     default:
         return "Install";
     }
@@ -987,11 +989,14 @@ static const char* queued_hub_job_kind(HubJob j) {
 static bool enqueue_hub_job(HubModel* hub, QueuedHubJob item) {
     if (!hub || !hub_job_is_queueable(item.job)) return false;
     const bool is_scan = hub_job_is_scan(item.job);
-    if (!is_scan && item.title_id.empty()) return false;
+    const bool removal = item.job == HubJob::ApplyFolderRemoval;
+    if (!is_scan && !removal && item.title_id.empty()) return false;
     std::string note;
     {
         std::lock_guard<std::mutex> lock(hub->mu);
-        if (!is_scan) {
+        if (removal) {
+            // Nothing to carry: the job reads the pending lists.
+        } else if (!is_scan) {
             if (item.apps_dir.empty() && !hub->job_apps_dir.empty())
                 item.apps_dir = std::move(hub->job_apps_dir);
             hub->job_apps_dir.clear();
@@ -999,30 +1004,21 @@ static bool enqueue_hub_job(HubModel* hub, QueuedHubJob item) {
             hub->job_prefetch_catalog = false;
         }
 
-        if (hub->job_running.load() && hub->job == item.job) {
-            if (is_scan) {
-                if (hub->job_platform_filter == item.platform_filter) return true;
-            } else if (hub->job_title_id == item.title_id) {
-                return true;
-            }
-        }
-        // At most one library scan/purge waiting — avoid spam-filling the queue.
-        if (is_scan) {
-            for (const auto& q : hub->job_queue) {
-                if (!hub_job_is_scan(q.job)) continue;
-                if (q.job == item.job && q.platform_filter == item.platform_filter)
-                    return true;
-                return false;
-            }
-        } else {
-            for (const auto& q : hub->job_queue) {
-                if (q.job == item.job && q.title_id == item.title_id) return true;
-            }
+        switch (hub_queue_verdict(hub->job_queue, hub->job_running.load(), hub->job,
+                                  hub->job_title_id, hub->job_platform_filter, item)) {
+        case QueueVerdict::Covered:
+            return true;
+        case QueueVerdict::Refused:
+            return false;
+        case QueueVerdict::Add:
+            break;
         }
         hub->job_queue.push_back(std::move(item));
         const QueuedHubJob& back = hub->job_queue.back();
         note = std::string("Queued ") + queued_hub_job_kind(back.job);
-        if (is_scan) {
+        if (removal) {
+            // no scope to name
+        } else if (is_scan) {
             note += back.platform_filter.empty()
                         ? ": all platforms"
                         : (": " + back.platform_filter);
@@ -1129,6 +1125,21 @@ bool HubModel::start_next_queued_job() {
     std::lock_guard<std::mutex> lock(mu);
     job_queue.push_front(next);
     return false;
+}
+
+void HubModel::queue_folder_removal(const AppConfig& before, const AppConfig& after) {
+    auto roms = removed_platform_folders(before.platform_rom_dirs, after.platform_rom_dirs);
+    auto bioses = removed_platform_folders(before.platform_bios_dirs, after.platform_bios_dirs);
+    if (roms.empty() && bioses.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        pending_rom_folder_removals.insert(pending_rom_folder_removals.end(), roms.begin(),
+                                           roms.end());
+        pending_bios_folder_removals.insert(pending_bios_folder_removals.end(), bioses.begin(),
+                                            bioses.end());
+    }
+    // Runs now, or after the job holding the worker (a scan included).
+    start_job(HubJob::ApplyFolderRemoval);
 }
 
 void HubModel::maybe_run_deferred_cache_gc() {
@@ -1884,9 +1895,11 @@ bool HubModel::start_job(HubJob j, const std::string& title_id, bool force_boxar
                     }
                 };
                 ScanResult result;
-                if (cfg.library_root.empty()) {
-                    append_log("scan requires library_root in config.json");
-                    set_status("Scan failed — set library_root");
+                for (const auto& w : cfg.load_warnings) append_log("config: " + w, LogLevel::Warn);
+                if (!cfg.has_rom_folders()) {
+                    append_log("scan requires library_root or a game folder for a system "
+                               "(platform_rom_dirs) in config.json");
+                    set_status("Scan failed — set library_root or a game folder");
                     break;
                 }
                 result = scan_rom_library(catalog, cfg, opts);
@@ -1906,7 +1919,7 @@ bool HubModel::start_job(HubJob j, const std::string& title_id, bool force_boxar
                 append_log(oss.str());
 
                 // BIOS scan follows ROM scan (same scope / full flag).
-                if (!cfg.bios_root.empty()) {
+                if (cfg.has_bios_folders()) {
                     set_status(std::string(rom_label) + ": scanning BIOS…");
                     if (full && plat_filter.empty()) {
                         append_log("Full rebuild: clearing BIOS index cache…");
@@ -2012,7 +2025,7 @@ bool HubModel::start_job(HubJob j, const std::string& title_id, bool force_boxar
                     oss << "\n  … +" << (pr.removed_paths.size() - 40) << " more";
                 append_log(oss.str());
 
-                if (!cfg.bios_root.empty()) {
+                if (cfg.has_bios_folders()) {
                     bios = load_bios_index(paths.bios_index_path);
                     auto bpr = purge_missing_bios_files(bios, catalog, plat_filter);
                     save_bios_index(paths.bios_index_path, bios);
@@ -2027,6 +2040,51 @@ bool HubModel::start_job(HubJob j, const std::string& title_id, bool force_boxar
                                ? "Clean missing complete — nothing missing"
                                : ("Clean missing complete — removed " +
                                   std::to_string(pr.removed_files) + " file(s)"));
+                break;
+            }
+            case HubJob::ApplyFolderRemoval: {
+                std::vector<PlatformFolderRef> roms, bioses;
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    roms.swap(pending_rom_folder_removals);
+                    bioses.swap(pending_bios_folder_removals);
+                }
+                // cfg was reloaded when this job started: the folders that
+                // remain are the saved ones.
+                std::ostringstream oss;
+                oss << "Folder removal:";
+                std::size_t dropped = 0;
+                if (!roms.empty()) {
+                    library = load_library_index(paths.library_index_path);
+                    std::map<std::string, std::vector<fs::path>> remaining;
+                    for (const auto& r : roms)
+                        remaining[r.platform] = configured_rom_roots(cfg, r.platform);
+                    const auto rr = drop_removed_folder_rows(library, roms, remaining);
+                    if (rr.removed_files) save_library_index(paths.library_index_path, library);
+                    dropped += rr.removed_files;
+                    oss << " " << rr.removed_files << " game file(s) dropped, "
+                        << rr.titles_rebound << " title(s) re-bound";
+                    for (size_t i = 0; i < rr.removed_paths.size() && i < 40; ++i)
+                        oss << "\n  - " << rr.removed_paths[i];
+                    if (rr.removed_paths.size() > 40)
+                        oss << "\n  … +" << (rr.removed_paths.size() - 40) << " more";
+                }
+                if (!bioses.empty()) {
+                    bios = load_bios_index(paths.bios_index_path);
+                    std::map<std::string, std::vector<fs::path>> remaining;
+                    for (const auto& r : bioses)
+                        remaining[r.platform] = configured_bios_roots(cfg, r.platform);
+                    const auto gone = drop_removed_bios_folder_rows(bios, catalog, bioses, remaining);
+                    if (!gone.empty()) save_bios_index(paths.bios_index_path, bios);
+                    dropped += gone.size();
+                    oss << " " << gone.size() << " BIOS file(s) dropped";
+                    for (size_t i = 0; i < gone.size() && i < 40; ++i) oss << "\n  - " << gone[i];
+                }
+                if (roms.empty() && bioses.empty()) oss << " nothing pending";
+                append_log(oss.str());
+                set_status(dropped == 0 ? "Folder removal: nothing to drop"
+                                        : ("Folder removal: dropped " + std::to_string(dropped) +
+                                           " file(s)"));
                 break;
             }
             case HubJob::ScanBios:
@@ -2072,9 +2130,11 @@ bool HubModel::start_job(HubJob j, const std::string& title_id, bool force_boxar
                         set_status(std::string(label) + ": matching catalog…");
                     }
                 };
-                if (cfg.bios_root.empty()) {
-                    append_log("bios scan requires bios_root in config.json");
-                    set_status("BIOS scan failed — set bios_root");
+                for (const auto& w : cfg.load_warnings) append_log("config: " + w, LogLevel::Warn);
+                if (!cfg.has_bios_folders()) {
+                    append_log("bios scan requires bios_root or a BIOS folder for a system "
+                               "(platform_bios_dirs) in config.json");
+                    set_status("BIOS scan failed — set bios_root or a BIOS folder");
                     break;
                 }
                 auto result = scan_bios_library(catalog, cfg, opts);
@@ -2084,6 +2144,7 @@ bool HubModel::start_job(HubJob j, const std::string& title_id, bool force_boxar
                 oss << (full ? "Full BIOS rescan: " : "BIOS scan: ") << result.files.size()
                     << " files, " << result.matches.size() << " title bindings, cache-hits "
                     << result.cache_hits;
+                for (const auto& err : result.errors) oss << "\n  error: " << err;
                 append_log(oss.str());
                 set_status(full ? "Full BIOS rescan complete" : "BIOS scan complete");
                 finish_pending_import_toast(*this);
@@ -3033,6 +3094,7 @@ void HubModel::open_settings() {
     }
 
     seed_setup_platform_folders();
+    settings.system_folders = system_folders_from_config(cfg);
     settings.dirty = false;
     show_romm_settings = false;
     show_psx_settings = false;
@@ -3066,6 +3128,8 @@ void HubModel::open_setup() {
     settings.ccache_max_gb = cfg.ccache_max_gb;
     settings.build_jobs = cfg.build_jobs;
     settings.platform_folders.clear();
+    // The wizard does not show them: not edited, so a save keeps them.
+    settings.system_folders = system_folders_from_config(cfg);
     settings.dirty = false;
     apply_suggested_library_roots(/*overwrite_nonempty=*/false);
     setup_emulation_root[0] = '\0';
@@ -3116,7 +3180,7 @@ bool HubModel::complete_setup(std::string* error) {
 
 bool HubModel::auto_scan_for_new_titles(const char* reason) {
     if (!cfg.auto_scan_after_catalog_update) return false;
-    if (cfg.library_root.empty()) return false; // nothing to scan against yet
+    if (!cfg.has_rom_folders()) return false; // nothing to scan against yet
 
     library = load_library_index(paths.library_index_path);
 
@@ -3244,6 +3308,13 @@ void HubModel::apply_pending_folder_pick() {
             set_status("Install folder selected");
         }
         folder_pick_install_index = -1;
+    } else if (target == FolderPickTarget::SystemFolder) {
+        // By row id: a row removed while the picker was open gets nothing.
+        if (set_system_folder_path(settings.system_folders, folder_pick_system_row, path)) {
+            settings.dirty = true;
+            set_status("Folder selected");
+        }
+        folder_pick_system_row = 0;
     }
 }
 
@@ -3822,9 +3893,17 @@ bool HubModel::save_settings(std::string* error) {
             next.platform_folders[row.platform] = std::move(folders);
         }
     }
+    // Per-system folders: only an edited list replaces config.json's.
+    if (const std::string clash = system_folders_conflict(settings.system_folders, paths.config_path);
+        !clash.empty()) {
+        if (error) *error = clash;
+        return false;
+    }
+    apply_system_folders(settings.system_folders, next, paths.config_path);
     next = normalize_config(std::move(next));
 
     if (!save_app_config(paths.config_path, next, error)) return false;
+    const AppConfig before = std::move(cfg);
     cfg = std::move(next);
     set_github_token(cfg.github_token);
     settings.prefer_local_boxart = cfg.prefer_local_boxart;
@@ -3843,6 +3922,7 @@ bool HubModel::save_settings(std::string* error) {
     settings.idle_build_keep_days = cfg.idle_build_keep_days;
     settings.ccache_max_gb = cfg.ccache_max_gb;
     settings.build_jobs = cfg.build_jobs;
+    settings.system_folders = system_folders_from_config(cfg);
     settings.dirty = false;
     set_status("Saved library settings");
     append_log("Wrote " + paths.config_path.string());
@@ -3868,6 +3948,8 @@ bool HubModel::save_settings(std::string* error) {
             }
         }
     }
+    // Last: the job may start at once and reload cfg on its thread.
+    queue_folder_removal(before, cfg);
     return true;
 }
 

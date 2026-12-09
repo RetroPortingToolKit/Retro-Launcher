@@ -390,17 +390,23 @@ int cmd_bios_scan(const retcomm::Paths& paths, const retcomm::Catalog& cat,
 
     retcomm::BiosScanResult result;
     fs::path bios_root = cfg.bios_root;
+    for (const auto& w : cfg.load_warnings) std::cerr << "  config: " << w << "\n";
     if (!bios_dirs.empty()) {
+        // Only the given roots; the configured folders are a separate scan.
         std::cerr << "Scanning " << bios_dirs.size() << " BIOS path(s)…\n";
         result = retcomm::scan_bios_roots(cat, cfg, bios_dirs, opts);
         if (bios_root.empty()) bios_root = bios_dirs[0];
     } else {
-        if (cfg.bios_root.empty()) {
-            std::cerr << "bios scan requires bios_root in config.json or --bios-dir DIR\n"
+        if (!cfg.has_bios_folders()) {
+            std::cerr << "bios scan requires bios_root or platform_bios_dirs in config.json, "
+                         "or --bios-dir DIR\n"
                       << "  tip: retcomm config\n";
             return 2;
         }
-        std::cerr << "Scanning BIOS tree " << cfg.bios_root.string() << "…\n";
+        if (!cfg.bios_root.empty())
+            std::cerr << "Scanning BIOS tree " << cfg.bios_root.string() << "…\n";
+        if (!cfg.platform_bios_dirs.empty())
+            std::cerr << "Scanning the per-system BIOS folders (platform_bios_dirs)…\n";
         result = retcomm::scan_bios_library(cat, cfg, opts);
     }
 
@@ -464,6 +470,7 @@ int cmd_scan(const retcomm::Paths& paths, const retcomm::Catalog& cat,
 
     retcomm::ScanResult result;
     fs::path lib_root = cfg.library_root;
+    for (const auto& w : cfg.load_warnings) std::cerr << "  config: " << w << "\n";
     if (!rom_dirs.empty()) {
         std::cerr << "Scanning " << rom_dirs.size() << " path(s) (platform-scoped)…\n";
         result = retcomm::scan_rom_roots(cat, cfg, rom_dirs, opts);
@@ -475,13 +482,17 @@ int cmd_scan(const retcomm::Paths& paths, const retcomm::Catalog& cat,
                 lib_root = rom_dirs[0];
         }
     } else {
-        if (cfg.library_root.empty()) {
-            std::cerr << "scan requires library_root in config.json or --rom-dir DIR\n"
+        if (!cfg.has_rom_folders()) {
+            std::cerr << "scan requires library_root or platform_rom_dirs in config.json, "
+                         "or --rom-dir DIR\n"
                       << "  tip: retcomm config\n";
             return 2;
         }
-        std::cerr << "Scanning library " << cfg.library_root.string()
-                  << " (catalog platforms only)…\n";
+        if (!cfg.library_root.empty())
+            std::cerr << "Scanning library " << cfg.library_root.string()
+                      << " (catalog platforms only)…\n";
+        if (!cfg.platform_rom_dirs.empty())
+            std::cerr << "Scanning the per-system game folders (platform_rom_dirs)…\n";
         result = retcomm::scan_rom_library(cat, cfg, opts);
     }
 

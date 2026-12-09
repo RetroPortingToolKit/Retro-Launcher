@@ -9,6 +9,12 @@
     "gba": ["gba"],
     "nds": ["nds"]
   },
+  "platform_rom_dirs": {
+    "psx": ["E:/PS1"]
+  },
+  "platform_bios_dirs": {
+    "psx": ["E:/PS1/bios"]
+  },
   "exclude_dirs": ["torrents", "emulators"],
   "prefer_local_boxart": false,
   "filter_unsupported_titles": false,
