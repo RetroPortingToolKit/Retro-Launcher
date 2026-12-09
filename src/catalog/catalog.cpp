@@ -164,6 +164,21 @@ Title parse_title(const json& j) {
         t.launch.linux = l.value("linux", "");
         t.launch.windows = l.value("windows", "");
         t.launch.macos = l.value("macos", "");
+        if (l.contains("programs") && l.at("programs").is_array()) {
+            for (const auto& p : l.at("programs")) {
+                if (!p.is_object()) continue;
+                TitleProgram prog;
+                prog.id = p.value("id", "");
+                prog.name = p.value("name", prog.id);
+                if (p.contains("discs") && p.at("discs").is_array())
+                    for (const auto& d : p.at("discs"))
+                        if (d.is_number_integer()) prog.discs.push_back(d.get<int>());
+                prog.linux = p.value("linux", "");
+                prog.windows = p.value("windows", "");
+                prog.macos = p.value("macos", "");
+                if (!prog.id.empty()) t.launch.programs.push_back(std::move(prog));
+            }
+        }
     }
 
     if (j.contains("romm") && j.at("romm").is_object()) {
@@ -282,6 +297,19 @@ const std::string& Title::asset_glob_for_os(const std::string& os) const {
 
 const std::string& Title::launch_binary_for_host() const {
     return launch_binary_for_os(host_os_key());
+}
+
+const TitleProgram* program_for_disc(const TitleLaunch& launch, int position) {
+    for (const auto& p : launch.programs)
+        if (std::find(p.discs.begin(), p.discs.end(), position) != p.discs.end()) return &p;
+    return nullptr;
+}
+
+const std::string& program_binary_for_host(const TitleProgram& program) {
+    const std::string os = host_os_key();
+    if (os == "windows") return program.windows;
+    if (os == "macos") return program.macos;
+    return program.linux;
 }
 
 const std::string& Title::asset_glob_for_host() const {

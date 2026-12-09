@@ -1005,6 +1005,23 @@ LaunchPlan plan_launch(const Paths& paths, const Title& title, const LaunchOptio
         lp.message = oss.str();
         return lp;
     }
+    // A set installs one executable per program in one folder; the install
+    // record names the first. Another program is its sibling.
+    if (!opts.program.empty() && !title.launch.programs.empty()) {
+        const TitleProgram* prog = nullptr;
+        for (const auto& p : title.launch.programs)
+            if (p.id == opts.program) prog = &p;
+        const std::string name = prog ? program_binary_for_host(*prog) : std::string();
+        const fs::path sibling = name.empty() ? fs::path() : lp.binary.parent_path() / name;
+        std::error_code ec;
+        if (sibling.empty() || !fs::is_regular_file(sibling, ec)) {
+            lp.ready = false;
+            lp.message = "cannot launch: " + title.id + " has no program '" + opts.program +
+                         "' in " + lp.binary.parent_path().string() + "\n";
+            return lp;
+        }
+        lp.binary = sibling;
+    }
 
     lp.cwd = lp.binary.parent_path();
     // Must run before anything derives paths from lp.cwd: an AppImage install

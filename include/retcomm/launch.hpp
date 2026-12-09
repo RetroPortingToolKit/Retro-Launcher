@@ -59,6 +59,9 @@ struct LaunchOptions {
     bool save_path_card2_blank = false;
     bool detach = false;
     bool dry_run = false;
+    // A set's program id (TitleLaunch::programs); empty starts the program the
+    // install record names (the first).
+    std::string program;
     // LaunchMode::Netplay (docs/NETPLAY_HANDOFF.md), absolute paths, one of:
     //   netplay_record  the launch record: the game starts that match
     //   netplay_query   a query: the game answers into "<query>.answer", exits

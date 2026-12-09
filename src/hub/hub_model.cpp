@@ -318,9 +318,40 @@ fs::path HubModel::play_media(const Title& t) const {
     return rom;
 }
 
+// 1-based position in rom_identity.discs of a disc the library holds for `t`,
+// or 0 when `media` is none of them.
+static int library_disc_position(const LibraryIndex& library, const Title& t,
+                                 const fs::path& media) {
+    if (media.empty()) return 0;
+    auto has = [](const std::vector<std::string>& want, const std::string& got) {
+        return !want.empty() && !got.empty() &&
+               std::find(want.begin(), want.end(), got) != want.end();
+    };
+    for (const auto& d : t.rom_identity.discs) {
+        for (const auto& f : library.files) {
+            if (f.title_id != t.id) continue;
+            if (!has(d.crc32, f.crc32) && !has(d.md5, f.md5) && !has(d.sha1, f.sha1) &&
+                !has(d.sha256, f.sha256))
+                continue;
+            const fs::path cue = companion_cue_for_disc_dump(f.path);
+            const fs::path found = cue.empty() ? fs::path(f.path) : cue;
+            if (same_install_root_path(found, media) ||
+                same_install_root_path(fs::path(f.path), media))
+                return d.index;
+        }
+    }
+    return 0;
+}
+
 LaunchOptions HubModel::play_launch_options(const Title& t) const {
     LaunchOptions opts;
     opts.rom_path = play_media(t);
+    // A set: the chosen disc decides which program starts (disc 2 → Claire).
+    if (!t.launch.programs.empty()) {
+        const int pos = library_disc_position(library, t, opts.rom_path);
+        if (const TitleProgram* prog = program_for_disc(t.launch, pos ? pos : 1))
+            opts.program = prog->id;
+    }
     apply_bios_choice_to_launch(t, bios, load_app_state(paths.state_path), opts);
     return opts;
 }
@@ -650,7 +681,10 @@ void HubModel::refresh_rows(bool check_updates, bool force_github_tags) {
                 }
                 if (found.empty()) continue;
                 std::string label = "Disc " + std::to_string(d.index);
-                if (!d.serial.empty()) label += " — " + d.serial;
+                if (const TitleProgram* prog = program_for_disc(t.launch, d.index))
+                    label += " — " + prog->name;
+                else if (!d.serial.empty())
+                    label += " — " + d.serial;
                 row.disc_choice_paths.push_back(found);
                 row.disc_choice_labels.push_back(label);
             }

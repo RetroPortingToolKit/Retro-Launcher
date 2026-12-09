@@ -1843,7 +1843,7 @@ int main(int argc, char** argv) {
         if (cmd == "launch") {
             if (args.size() < 2) {
                 std::cerr << "usage: retcomm launch <title-id> [--rom PATH] [--bios PATH] "
-                             "[--save PATH] [--mode default|direct|netplay] [--detach] "
+                             "[--save PATH] [--mode default|direct|netplay] [--program ID] [--detach] "
                              "[--dry-run]\n";
                 return 2;
             }
@@ -1863,6 +1863,8 @@ int main(int argc, char** argv) {
                         std::cerr << err << "\n";
                         return 2;
                     }
+                } else if (args[i] == "--program" && i + 1 < args.size()) {
+                    opts.program = args[++i];
                 } else if (args[i] == "--detach") {
                     opts.detach = true;
                 } else if (args[i] == "--dry-run") {
