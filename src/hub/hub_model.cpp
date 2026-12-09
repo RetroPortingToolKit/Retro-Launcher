@@ -529,7 +529,7 @@ void HubModel::refresh_rows(bool check_updates, bool force_github_tags) {
         if (!t.rom_identity.filenames.empty())
             row.suggested_rom = t.rom_identity.filenames.front();
 
-        row.author = t.github_owner();
+        row.author = t.display_author();
         row.github_url = t.github_source_url();
         row.author_notes = t.author_notes;
 

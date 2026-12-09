@@ -65,6 +65,7 @@ Title parse_title(const json& j) {
     t.homepage = j.value("homepage", "");
     t.notes = j.value("notes", "");
     t.author_notes = j.value("author_notes", "");
+    t.author = j.value("author", "");
     t.boxart = j.value("boxart", "");
     t.install_dir_name = j.value("install_dir_name", t.id);
     t.rom_extensions = string_array(j, "rom_extensions");
@@ -295,6 +296,10 @@ std::string Title::github_owner() const {
     const auto slash = release.github.find('/');
     if (slash == std::string::npos || slash == 0) return {};
     return release.github.substr(0, slash);
+}
+
+std::string Title::display_author() const {
+    return author.empty() ? github_owner() : author;
 }
 
 std::string Title::github_source_url() const {

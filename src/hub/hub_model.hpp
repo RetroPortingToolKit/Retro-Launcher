@@ -217,7 +217,7 @@ struct TitleRow {
     // title app's data dir (its payload is read-only).
     std::string mods_state_dir;
     std::string runtime; // "native" | "wine"
-    std::string author;        // GitHub owner from release.github
+    std::string author;        // Catalog author, else the GitHub owner from release.github
     std::string github_url;    // source repo URL
     std::string author_notes;  // Optional message from the recomp/decomp author
     std::string boxart_path;   // local cover image when found
