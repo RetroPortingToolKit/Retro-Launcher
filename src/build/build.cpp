@@ -4745,6 +4745,10 @@ InstallResult build_title(const Paths& paths_in, const Title& title, const Build
             const AppConfig ccache_cfg = load_app_config(paths.config_path);
             const auto cc_env = shared_ccache_env(paths, ccache_cfg);
             gen_env.insert(gen_env.end(), cc_env.begin(), cc_env.end());
+            // The generator builds its tools with CMAKE_BUILD_PARALLEL_LEVEL,
+            // or every CPU when it is unset.
+            gen_env.emplace_back("CMAKE_BUILD_PARALLEL_LEVEL",
+                                 std::to_string(effective_build_jobs(ccache_cfg.build_jobs)));
         }
 
         if (opts.on_output) opts.on_output("$ " + gen_preview.str());
@@ -4989,10 +4993,14 @@ InstallResult build_title(const Paths& paths_in, const Title& title, const Build
         if (opts.on_output) opts.on_output(line);
     };
     auto tc_cmake_env = toolchain_cmake_env(path_prefix);
+    int build_jobs = 1;
     {
         const AppConfig ccache_cfg = load_app_config(paths.config_path);
         const auto cc_env = shared_ccache_env(paths, ccache_cfg);
         tc_cmake_env.insert(tc_cmake_env.end(), cc_env.begin(), cc_env.end());
+        // Settings → Builds and caches → Build jobs (0 = half the CPUs).
+        build_jobs = effective_build_jobs(ccache_cfg.build_jobs);
+        tc_cmake_env.emplace_back("CMAKE_BUILD_PARALLEL_LEVEL", std::to_string(build_jobs));
     }
 
     if (skip_configure) {
@@ -5030,6 +5038,7 @@ InstallResult build_title(const Paths& paths_in, const Title& title, const Build
         build_args.push_back(title.build.cmake.config);
     }
     build_args.push_back("-j");
+    build_args.push_back(std::to_string(build_jobs));
     if (opts.on_output) {
         std::ostringstream cmd_preview;
         for (size_t i = 0; i < build_args.size(); ++i) {
@@ -5079,6 +5088,7 @@ InstallResult build_title(const Paths& paths_in, const Title& title, const Build
                 retry_args.push_back(title.build.cmake.config);
             }
             retry_args.push_back("-j");
+            retry_args.push_back(std::to_string(build_jobs));
             cmake_log.clear();
             const int retry_rc = run_with_path(retry_args, src.root, path_prefix, &cmake_log,
                                                stream_cli, tc_cmake_env);
