@@ -1,0 +1,42 @@
+{
+  "good": {
+    "single_a.chd": {
+      "bytes": 150528,
+      "crc32": "e7e7b410",
+      "md5": "07387bc3c76f6917445d2d3e41cd2b1c",
+      "sha1": "05252dda3de6aec7b05ee9a352b522934060d3da",
+      "sha256": "24b7f7da6d4ceec8bd7bc92b6bf4e4c0c620a8aa18107e4cce9aaac0f8204fbb",
+      "track1_frames": 64,
+      "tracks": 1
+    },
+    "single_b.chd": {
+      "bytes": 150528,
+      "crc32": "16e0a021",
+      "md5": "a06636400a429f84eb25c6baee97e977",
+      "sha1": "4b966914e359cf9a1c022536c4d852ab213275bd",
+      "sha256": "b26e1404547273e4766b4a95edc458779d7d531099965f339afa1dc1ccc19114",
+      "track1_frames": 64,
+      "tracks": 1
+    },
+    "two_track.chd": {
+      "bytes": 150528,
+      "crc32": "ef82c937",
+      "md5": "b4472913d01950ab0f552a9451d5da4f",
+      "sha1": "fc62a39864627a2070f92b32a6c7e721c0b5b6de",
+      "sha256": "bd9ab30dac27a146e7ae8591ea3208da0cc0b35b770e68732510336ce6ebba03",
+      "track1_frames": 64,
+      "tracks": 2
+    }
+  },
+  "refused": {
+    "bad_block_crc.chd": "damaged_block",
+    "no_cd_metadata.chd": "no_cd_metadata",
+    "parent.chd": "has_parent",
+    "stored_pregap.chd": "track1_stored_pregap",
+    "track1_mode1.chd": "track1_not_mode2_raw",
+    "truncated.chd": "truncated",
+    "version4.chd": "unsupported_version",
+    "virtual_pregap.chd": "track1_virtual_pregap",
+    "wrong_magic.chd": "not_chd"
+  }
+}

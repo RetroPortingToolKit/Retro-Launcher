@@ -432,7 +432,7 @@ directory:
 | `fonts/` | Lato UI face and its OFL notice. Found beside the executable; without it the hub falls back to ImGui's default font. |
 | `retcomm.png`, `platforms/`, `controllers/`, `setup/` | Window icon and library-UI art, found beside the executable, as in the AppImage. Direct mode does not use them. |
 | `LICENSE` | Retro Launcher's licence. |
-| `licenses/` | SDL3, and what is linked statically into `retro-hub`: Dear ImGui, miniz, stb, nlohmann/json, Retro-Runtime. |
+| `licenses/` | SDL3, and what is linked statically into `retro-hub`: Dear ImGui, miniz, stb, nlohmann/json, libchdr, Retro-Runtime. |
 | `packaging/title/`, `packaging/common/` | The title-app kit ([`packaging/README.md`](../packaging/README.md#title-apps)); it finds the hub at `../..`. |
 
 **It does not contain `retro-core-runner`.** Take it from
