@@ -29,7 +29,7 @@ If linking is still impossible, Retro falls back to a private copy from the
 engines cache. Titles that pin the
 same `psxrecomp` / `recomp-ui` commit therefore share one source tree on disk.
 BIOS generated C under `psxrecomp/generated/` lives in that shared pin. Readiness
-checks recognize OpenBIOS, SCPH1001, and SCPH5552 output. Content-sync of game updates never writes through
+checks recognize OpenBIOS, SCPH1001, SCPH5552, and SCPH5500 output. Content-sync of game updates never writes through
 those links — engines are re-harvested from the staging zip instead. Developer
 overrides via `RETCOMM_SOURCE_DIR` skip promotion so local checkouts stay intact.
 
@@ -41,7 +41,8 @@ requires **both** emitters (no separate tools zip). The setup host inside `src/`
 is never treated as a finished Play install — only `releases/` (or `current/`)
 counts.
 
-The harvested PSX SDK retains the SCPH5552 profile and its matching seed file.
+The harvested PSX SDK retains the SCPH5552 and SCPH5500 profiles and their
+matching seed files.
 It does not copy the player's retail BIOS image into the shared SDK.
 The selected game recipe still decides which BIOS to generate.
 Run `python scripts/test_psx_bios_readiness.py` to check the production readiness
