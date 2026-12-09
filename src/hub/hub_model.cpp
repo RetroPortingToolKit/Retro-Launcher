@@ -1574,9 +1574,12 @@ bool HubModel::start_job(HubJob j, const std::string& title_id, bool force_boxar
                     const fs::path rom = library.preferred_rom(title_id);
                     const bool no_rom = rom.empty() || !fs::is_regular_file(rom, rom_ec);
                     if (no_rom) {
-                        std::lock_guard<std::mutex> lock(mu);
-                        missing_rom_prompt_id = title_id;
-                        show_missing_rom_prompt = true;
+                        {
+                            std::lock_guard<std::mutex> lock(mu);
+                            missing_rom_prompt_id = title_id;
+                            show_missing_rom_prompt = true;
+                        }
+                        // set_status takes mu itself (non-recursive mutex).
                         set_status("ROM required to build — scan or download from RomM");
                         break;
                     }
