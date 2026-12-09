@@ -17,6 +17,12 @@ std::string lower_ext(const fs::path& p) {
     return e;
 }
 
+std::string norm_path(const fs::path& p) {
+    std::error_code ec;
+    fs::path c = fs::weakly_canonical(p, ec);
+    return (ec ? p : c).string();
+}
+
 bool list_has(const std::vector<std::string>& hay, const std::string& needle) {
     for (const auto& h : hay) {
         if (h == needle) return true;
@@ -526,6 +532,8 @@ void walk_platform_root(const fs::path& root, const std::string& platform,
     if (ec) {
         result.errors.push_back("scan error under " + root.string() + ": " + ec.message());
     }
+    // Rows under this folder are pruned only when the walk saw all of it.
+    result.coverage.push_back({root, platform, !ec});
 
     hash_candidates(candidates, platform, need, opts, result);
     // After the plain dumps, so a title a .cue/.bin already identifies needs no
@@ -595,16 +603,66 @@ std::vector<std::pair<std::string, fs::path>> roots_for_library(const Catalog& c
         if (platform_allowed(opts, t.platform)) platforms.insert(t.platform);
     }
 
-    for (const auto& platform : platforms) {
-        auto pr = config.platform_roots(platform);
-        if (pr.empty()) {
-            errors_out.errors.push_back(
-                "no folder for platform '" + platform + "' under " +
-                config.library_root.string() +
-                " (tried: " + join_folders(config.folders_for_platform(platform)) + ")");
+    std::error_code ec;
+    const bool have_library = !config.library_root.empty() &&
+                              fs::is_directory(config.library_root, ec);
+    std::vector<std::string> sorted(platforms.begin(), platforms.end());
+    std::sort(sorted.begin(), sorted.end());
+    for (const auto& platform : sorted) {
+        std::vector<fs::path> pr;
+        if (have_library) {
+            for (const auto& folder : config.folders_for_platform(platform)) {
+                fs::path p = config.library_root / folder;
+                if (fs::is_directory(p, ec)) pr.push_back(std::move(p));
+            }
+        }
+        const auto listed = config.platform_rom_dirs.find(platform);
+        const bool has_listed = listed != config.platform_rom_dirs.end();
+        if (has_listed) {
+            for (const auto& d : listed->second) {
+                // A typo or an unplugged drive must not look like "no games".
+                if (!fs::is_directory(d, ec)) {
+                    errors_out.errors.push_back("game folder for '" + platform +
+                                                "' missing or unreadable: " + d.string());
+                    continue;
+                }
+                pr.push_back(d);
+            }
+        }
+        // A folder inside another one of the same platform is walked by it.
+        std::vector<fs::path> kept;
+        for (size_t i = 0; i < pr.size(); ++i) {
+            bool inside = false;
+            for (size_t k = 0; k < pr.size() && !inside; ++k) {
+                if (k == i) continue;
+                const std::string outer = norm_path(pr[k]);
+                const std::string inner = norm_path(pr[i]);
+                if (inner == outer) {
+                    inside = k < i; // keep the first of two equal entries
+                } else if (inner.size() > outer.size() &&
+                           inner.compare(0, outer.size(), outer) == 0 &&
+                           (inner[outer.size()] == '/' || inner[outer.size()] == '\\')) {
+                    inside = true;
+                }
+            }
+            if (!inside) kept.push_back(pr[i]);
+        }
+        if (kept.empty()) {
+            // Only worth a line when the library root itself is in use.
+            if (have_library && !has_listed)
+                errors_out.errors.push_back(
+                    "no folder for platform '" + platform + "' under " +
+                    config.library_root.string() +
+                    " (tried: " + join_folders(config.folders_for_platform(platform)) + ")");
             continue;
         }
-        for (auto& p : pr) roots.emplace_back(platform, std::move(p));
+        for (auto& p : kept) roots.emplace_back(platform, std::move(p));
+    }
+    for (const auto& [plat, dirs] : config.platform_rom_dirs) {
+        (void)dirs;
+        if (platform_allowed(opts, plat) && !platforms.count(plat))
+            errors_out.errors.push_back("game folders listed for '" + plat +
+                                        "', which has no catalog titles");
     }
     return roots;
 }
@@ -641,31 +699,52 @@ void merge_results(ScanResult& into, ScanResult&& from) {
     into.scanned_roots.insert(into.scanned_roots.end(),
                               std::make_move_iterator(from.scanned_roots.begin()),
                               std::make_move_iterator(from.scanned_roots.end()));
+    into.coverage.insert(into.coverage.end(), std::make_move_iterator(from.coverage.begin()),
+                         std::make_move_iterator(from.coverage.end()));
     into.hashed_files += from.hashed_files;
     into.skipped_hash += from.skipped_hash;
     into.cache_hits += from.cache_hits;
 }
 
+void set_origin(ScanResult& result, const char* origin) {
+    for (auto& rf : result.files) rf.origin = origin;
+}
+
 } // namespace
+
+bool covered_by_scan(const std::string& path, const std::string& platform,
+                     const std::vector<ScanCoverage>& coverage) {
+    for (const auto& c : coverage) {
+        if (!c.completed) continue;
+        if (c.platform != "*" && c.platform != platform) continue;
+        const std::string r = norm_path(c.root);
+        if (path == r) return true;
+        if (path.size() > r.size() && path.compare(0, r.size(), r) == 0 &&
+            (path[r.size()] == '/' || path[r.size()] == '\\'))
+            return true;
+    }
+    return false;
+}
 
 ScanResult scan_rom_library(const Catalog& catalog, const AppConfig& config,
                             const ScanOptions& opts) {
     ScanResult result;
-    if (config.library_root.empty()) {
-        result.errors.push_back(
-            "no library_root configured — set it in config.json or pass --rom-dir");
+    if (!config.has_rom_folders()) {
+        result.errors.push_back("no library_root or platform_rom_dirs configured — set one "
+                                "in config.json or pass --rom-dir");
         return result;
     }
 
     std::error_code ec;
-    if (!fs::is_directory(config.library_root, ec)) {
+    if (!config.library_root.empty() && !fs::is_directory(config.library_root, ec)) {
         result.errors.push_back("library_root missing: " + config.library_root.string());
-        return result;
+        if (config.platform_rom_dirs.empty()) return result;
     }
 
     auto roots = roots_for_library(catalog, config, opts, result);
     auto scanned = scan_tagged_roots(catalog, config, roots, opts);
     scanned.errors.insert(scanned.errors.begin(), result.errors.begin(), result.errors.end());
+    set_origin(scanned, kOriginConfigured);
     return scanned;
 }
 
@@ -680,8 +759,11 @@ ScanResult scan_rom_roots(const Catalog& catalog, const AppConfig& config,
         if (ec) use = root;
 
         if (looks_like_library_root(use, catalog, config)) {
+            // Only the root given: the configured per-system folders are a
+            // separate input (scan_rom_library).
             AppConfig tmp = config;
             tmp.library_root = use;
+            tmp.platform_rom_dirs.clear();
             merge_results(combined, scan_rom_library(catalog, tmp, opts));
             continue;
         }
@@ -696,6 +778,7 @@ ScanResult scan_rom_roots(const Catalog& catalog, const AppConfig& config,
     // Rematch once across merged files so duplicates across roots collapse cleanly.
     combined.matches.clear();
     match_titles(catalog, combined);
+    set_origin(combined, kOriginExplicit);
     return combined;
 }
 

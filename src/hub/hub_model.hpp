@@ -91,6 +91,9 @@ enum class HubJob : int {
     HardResetLibrarySettings,
     // Delete every Retro data/config root plus the app itself, then exit for good.
     UninstallEverything,
+    // Drop the index rows of per-system folders taken out of Settings
+    // (HubModel::queue_folder_removal). Serialized with the scans.
+    ApplyFolderRemoval,
 };
 
 // Title install/build/update family — mutually exclusive with library scans.
@@ -130,6 +133,7 @@ inline bool hub_job_is_queueable(HubJob j) {
     case HubJob::ScanBios:
     case HubJob::FullScanBios:
     case HubJob::PurgeMissingFiles:
+    case HubJob::ApplyFolderRemoval:
         return true;
     default:
         return false;
@@ -161,6 +165,48 @@ inline bool hub_job_is_scan(HubJob j) {
     default:
         return false;
     }
+}
+
+// What enqueue_hub_job does with a job that cannot start now: Add it to the
+// queue, or Covered (the same work is running or already waiting), or
+// Refused. `running*` describe the job holding the worker.
+enum class QueueVerdict : int { Add, Covered, Refused };
+inline QueueVerdict hub_queue_verdict(const std::deque<QueuedHubJob>& queue, bool running,
+                                      HubJob running_job, const std::string& running_title,
+                                      const std::string& running_filter, const QueuedHubJob& item) {
+    if (!hub_job_is_queueable(item.job)) return QueueVerdict::Refused;
+    // A folder removal takes every pending removal when it starts, so one
+    // waiting is enough. A running one may already have taken its list, so it
+    // never stands in for a new one. It waits beside the scans, not in their
+    // one-waiting slot: a scan queued behind it still runs, and after it.
+    if (item.job == HubJob::ApplyFolderRemoval) {
+        for (const auto& q : queue)
+            if (q.job == item.job) return QueueVerdict::Covered;
+        return QueueVerdict::Add;
+    }
+    const bool is_scan = hub_job_is_scan(item.job);
+    if (!is_scan && item.title_id.empty()) return QueueVerdict::Refused;
+    if (running && running_job == item.job) {
+        if (is_scan) {
+            if (running_filter == item.platform_filter) return QueueVerdict::Covered;
+        } else if (running_title == item.title_id) {
+            return QueueVerdict::Covered;
+        }
+    }
+    // At most one library scan/purge waiting — avoid spam-filling the queue.
+    if (is_scan) {
+        for (const auto& q : queue) {
+            if (!hub_job_is_scan(q.job)) continue;
+            if (q.job == item.job && q.platform_filter == item.platform_filter)
+                return QueueVerdict::Covered;
+            return QueueVerdict::Refused;
+        }
+    } else {
+        for (const auto& q : queue) {
+            if (q.job == item.job && q.title_id == item.title_id) return QueueVerdict::Covered;
+        }
+    }
+    return QueueVerdict::Add;
 }
 
 struct TitleRow {
@@ -217,7 +263,7 @@ struct TitleRow {
     // title app's data dir (its payload is read-only).
     std::string mods_state_dir;
     std::string runtime; // "native" | "wine"
-    std::string author;        // GitHub owner from release.github
+    std::string author;        // Catalog author, else the GitHub owner from release.github
     std::string github_url;    // source repo URL
     std::string author_notes;  // Optional message from the recomp/decomp author
     std::string boxart_path;   // local cover image when found
@@ -270,6 +316,110 @@ struct InstallRootEdit {
     char path[1024]{};
 };
 
+// Library settings → Folders: one row per per-system game or BIOS folder
+// (AppConfig::platform_rom_dirs / platform_bios_dirs). Each row has a stable
+// id, so a folder picker's late answer lands on the row that asked, or on
+// none when that row was removed meanwhile.
+struct SystemFolderRow {
+    int id = 0;
+    std::string platform; // catalog platform slug, e.g. psx
+    std::string path;     // as typed or picked; relative reads like library_root
+    bool bios = false;    // a BIOS folder; else a game folder
+};
+
+struct SystemFoldersDraft {
+    std::vector<SystemFolderRow> rows;
+    int next_id = 1;
+    // False until the user changes a row: a save then keeps config.json's
+    // lists as they are. True with no rows means "edited to empty".
+    bool edited = false;
+};
+
+// The rows for cfg's lists, each path as config.json holds it; not edited.
+inline SystemFoldersDraft system_folders_from_config(const AppConfig& cfg) {
+    SystemFoldersDraft d;
+    auto text = [&](const fs::path& p) {
+        const auto it = cfg.relative_paths.find(p.generic_string());
+        return it != cfg.relative_paths.end() ? it->second : p.string();
+    };
+    for (const bool bios : {false, true}) {
+        for (const auto& [plat, dirs] : bios ? cfg.platform_bios_dirs : cfg.platform_rom_dirs) {
+            for (const auto& dir : dirs) d.rows.push_back({d.next_id++, plat, text(dir), bios});
+        }
+    }
+    return d;
+}
+
+inline SystemFolderRow* find_system_folder_row(SystemFoldersDraft& d, int id) {
+    for (auto& r : d.rows)
+        if (r.id == id) return &r;
+    return nullptr;
+}
+
+// A new empty row; returns its id.
+inline int add_system_folder_row(SystemFoldersDraft& d, const std::string& platform, bool bios) {
+    d.rows.push_back({d.next_id++, platform, std::string{}, bios});
+    d.edited = true;
+    return d.rows.back().id;
+}
+
+inline bool remove_system_folder_row(SystemFoldersDraft& d, int id) {
+    for (auto it = d.rows.begin(); it != d.rows.end(); ++it) {
+        if (it->id != id) continue;
+        d.rows.erase(it);
+        d.edited = true;
+        return true;
+    }
+    return false;
+}
+
+// A typed or picked folder for row `id`; false (nothing changes) when the row
+// is gone.
+inline bool set_system_folder_path(SystemFoldersDraft& d, int id, const std::string& path) {
+    SystemFolderRow* r = find_system_folder_row(d, id);
+    if (!r) return false;
+    if (r->path != path) {
+        r->path = path;
+        d.edited = true;
+    }
+    return true;
+}
+
+// One folder serves one platform (the index keeps one platform per file).
+// Returns a message naming the first folder listed for two, else empty.
+inline std::string system_folders_conflict(const SystemFoldersDraft& d, const fs::path& config_path) {
+    for (size_t i = 0; i < d.rows.size(); ++i) {
+        const auto& a = d.rows[i];
+        if (a.platform.empty() || a.path.empty()) continue;
+        for (size_t k = i + 1; k < d.rows.size(); ++k) {
+            const auto& b = d.rows[k];
+            if (b.bios != a.bios || b.platform.empty() || b.platform == a.platform) continue;
+            const fs::path pa = resolve_config_path(config_path, a.path);
+            const fs::path pb = resolve_config_path(config_path, b.path);
+            if (pa.lexically_normal() == pb.lexically_normal() || same_install_root_path(pa, pb))
+                return a.path + " is listed for both " + a.platform + " and " + b.platform;
+        }
+    }
+    return {};
+}
+
+// The rows into `next` when edited; a row without a platform or a folder is
+// skipped. Not edited: `next` keeps its lists.
+inline void apply_system_folders(const SystemFoldersDraft& d, AppConfig& next,
+                                 const fs::path& config_path) {
+    if (!d.edited) return;
+    next.platform_rom_dirs.clear();
+    next.platform_bios_dirs.clear();
+    for (const auto& r : d.rows) {
+        if (r.platform.empty() || r.path.empty()) continue;
+        auto& list = (r.bios ? next.platform_bios_dirs : next.platform_rom_dirs)[r.platform];
+        const fs::path p = resolve_config_path(config_path, r.path);
+        bool dup = false;
+        for (const auto& q : list) dup = dup || q == p;
+        if (!dup) list.push_back(p);
+    }
+}
+
 struct SettingsDraft {
     char library_root[1024]{};
     char bios_root[1024]{};
@@ -289,10 +439,12 @@ struct SettingsDraft {
     int keep_release_zips_per_repo = 1;
     int idle_build_keep_days = 14;
     int ccache_max_gb = 5;
+    int build_jobs = 0; // 0 = automatic
     float ui_scale = 0.f; // 0 = follow the display; applied live, Save persists
     std::vector<PlatformFolderEdit> platform_folders;
     std::vector<InstallRootEdit> install_roots;
     int default_install_root_index = 0;
+    SystemFoldersDraft system_folders;
     bool dirty = false;
 };
 
@@ -359,6 +511,7 @@ enum class FolderPickTarget : int {
     EmulationRoot, // Easy setup: parent of roms/bios/saves
     InstallRoot,   // Library Settings → add/edit game install location
     DataRoot,      // Advanced setup / Settings: Retro's own config+data folder
+    SystemFolder,  // Library Settings → a per-system game or BIOS folder row
 };
 
 // First-run wizard path after the Easy / Advanced chooser.
@@ -529,6 +682,7 @@ struct HubModel {
     // Background release-zip prefetch (separate from job_running so Update still works).
     std::atomic<bool> prefetch_running{false};
     std::atomic<bool> prefetch_cancel{false}; // SelfUpdate / exit: stop between titles
+    std::atomic<bool> boxart_cancel{false};   // exit: cover fetch claims no new titles
     std::thread prefetch_worker;
     // Set by Install/Update/GenerateRebuild when skip_cache_gc; drained when the
     // main worker is idle and the queue is empty (out-of-process prune preferred).
@@ -582,6 +736,7 @@ struct HubModel {
     std::string folder_pick_path;
     bool folder_pick_busy = false;
     int folder_pick_install_index = -1; // InstallRoot row being browsed
+    int folder_pick_system_row = 0;     // SystemFolder row id being browsed (0 = none)
 
     // ---- Retro data folder (portable / second-drive root) ----------------
     // Change requested from Settings or wizard Finish; applied by
@@ -684,6 +839,13 @@ struct HubModel {
     void note_recent_title(const std::string& id);
     // Pop the next queued job and start it (no-op if busy or empty).
     bool start_next_queued_job();
+    // Per-system folders taken out between `before` and `after` (a Settings
+    // save): remembered, then applied by an ApplyFolderRemoval job in the
+    // same serialized queue as the scans.
+    void queue_folder_removal(const AppConfig& before, const AppConfig& after);
+    // Guarded by mu; ApplyFolderRemoval takes both lists when it starts.
+    std::vector<PlatformFolderRef> pending_rom_folder_removals;
+    std::vector<PlatformFolderRef> pending_bios_folder_removals;
     // When the worker is idle and the queue is empty, run deferred post-build
     // cache GC out-of-process (no-op if nothing pending / auto_gc off).
     void maybe_run_deferred_cache_gc();

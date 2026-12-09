@@ -2,6 +2,7 @@
 
 #include "retcomm/catalog.hpp"
 #include "retcomm/config.hpp"
+#include "retcomm/romscan.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -26,6 +27,8 @@ struct BiosFile {
     std::string sha256;
     std::string title_id;   // empty if unmatched
     std::string matched_by; // crc32 | md5 | sha1 | sha256 | filename | size
+    // kOriginConfigured or kOriginExplicit (romscan.hpp); empty for older rows.
+    std::string origin;
 };
 
 struct BiosTitleBind {
@@ -80,6 +83,8 @@ BiosPurgeMissingResult purge_missing_bios_files(BiosIndex& index, const Catalog&
 
 struct BiosScanResult {
     std::vector<fs::path> scanned_roots;
+    // Walks made; rows are pruned only under a completed one ("*" = flat).
+    std::vector<ScanCoverage> coverage;
     std::vector<BiosFile> files;
     std::vector<BiosTitleBind> matches;
     std::size_t hashed_files = 0;
@@ -91,8 +96,12 @@ struct BiosScanResult {
 BiosIndex load_bios_index(const fs::path& path);
 bool save_bios_index(const fs::path& path, const BiosIndex& index);
 
+// The configured folders: bios_root (flat and per-platform subfolders) and
+// each platform's own BIOS folders (platform_bios_dirs). A listed folder that
+// is missing or unreadable is an error line; nothing under it is pruned.
 BiosScanResult scan_bios_library(const Catalog& catalog, const AppConfig& cfg,
                                  const BiosScanOptions& opts = {});
+// Explicit roots only (CLI --bios-dir); platform_bios_dirs are not walked.
 BiosScanResult scan_bios_roots(const Catalog& catalog, const AppConfig& cfg,
                                const std::vector<fs::path>& roots,
                                const BiosScanOptions& opts = {});
@@ -105,5 +114,13 @@ void merge_bios_scan_into_index(BiosIndex& index, const Catalog& catalog,
 // titles appear that share dumps already in the index.
 // Returns the number of titles with at least one matching BIOS dump.
 std::size_t rematch_bios_titles(BiosIndex& index, const Catalog& catalog);
+
+// A per-system BIOS folder taken out of the config: drops the rows a
+// configured scan found under a removed (platform, folder) that no remaining
+// folder of the platform contains (`remaining`: platform ->
+// configured_bios_roots), then rematches every title. Returns rows dropped.
+std::vector<std::string> drop_removed_bios_folder_rows(
+    BiosIndex& index, const Catalog& catalog, const std::vector<PlatformFolderRef>& removed,
+    const std::map<std::string, std::vector<fs::path>>& remaining);
 
 } // namespace retcomm

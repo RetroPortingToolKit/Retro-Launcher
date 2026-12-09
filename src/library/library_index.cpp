@@ -46,6 +46,7 @@ LibraryFile file_from_json(const json& j) {
     f.sha256 = j.value("sha256", "");
     f.title_id = j.value("title_id", "");
     f.matched_by = j.value("matched_by", "");
+    f.origin = j.value("origin", "");
     f.decoded_size = j.value("decoded_size", 0ull);
     f.track_count = j.value("track_count", 0);
     return f;
@@ -62,7 +63,8 @@ json file_to_json(const LibraryFile& f) {
                 {"sha1", f.sha1},
                 {"sha256", f.sha256},
                 {"title_id", f.title_id},
-                {"matched_by", f.matched_by}};
+                {"matched_by", f.matched_by},
+                {"origin", f.origin}};
     if (f.decoded_size) j["decoded_size"] = f.decoded_size;
     if (f.track_count) j["track_count"] = f.track_count;
     return j;
@@ -693,6 +695,9 @@ void merge_scan_into_index(LibraryIndex& index, const Catalog& catalog,
         if (!rf.md5.empty()) f.md5 = rf.md5;
         if (!rf.sha1.empty()) f.sha1 = rf.sha1;
         if (!rf.sha256.empty()) f.sha256 = rf.sha256;
+        // A row found both ways is explicit: removing a configured folder
+        // must not drop a file a --rom-dir scan also found.
+        if (f.origin != kOriginExplicit && !rf.origin.empty()) f.origin = rf.origin;
         if (chd && rf_hashed) {
             f.decoded_size = rf.decoded_size;
             f.track_count = rf.track_count;
@@ -721,12 +726,13 @@ void merge_scan_into_index(LibraryIndex& index, const Catalog& catalog,
         }
     }
 
-    // Drop vanished files that lived under scanned roots.
-    if (!scan.scanned_roots.empty()) {
+    // Drop vanished files, only of the platform a walk covered and only under
+    // a walk that completed (a missing or unreadable folder keeps its rows).
+    if (!scan.coverage.empty()) {
         std::vector<LibraryFile> kept;
         kept.reserve(index.files.size());
         for (auto& f : index.files) {
-            if (under_any_root(f.path, scan.scanned_roots) && !seen.count(f.path))
+            if (!seen.count(f.path) && covered_by_scan(f.path, f.platform, scan.coverage))
                 continue;
             kept.push_back(std::move(f));
         }
@@ -761,6 +767,7 @@ void merge_scan_into_index(LibraryIndex& index, const Catalog& catalog,
             cf.mtime_sec = mtime;
             cf.title_id = f.title_id;
             cf.matched_by = "companion-cue";
+            if (cf.origin != kOriginExplicit) cf.origin = f.origin;
             if (existing) {
                 *existing = std::move(cf);
             } else {
@@ -869,6 +876,7 @@ void rebuild_title_binds(LibraryIndex& index) {
         cf.mtime_sec = file_mtime_sec(cue);
         cf.title_id = f.title_id;
         cf.matched_by = "companion-cue";
+        cf.origin = f.origin;
         index.by_path[cue_norm] = index.files.size();
         index.files.push_back(std::move(cf));
     }
@@ -961,6 +969,69 @@ std::size_t rematch_library_titles(LibraryIndex& index, const Catalog& catalog) 
     }
     if (bound) rebuild_title_binds(index);
     return bound;
+}
+
+FolderRemovalResult drop_removed_folder_rows(
+    LibraryIndex& index, const std::vector<PlatformFolderRef>& removed,
+    const std::map<std::string, std::vector<fs::path>>& remaining) {
+    FolderRemovalResult r;
+    if (removed.empty()) return r;
+    std::unordered_set<std::string> dropped;
+    std::vector<LibraryFile> kept;
+    kept.reserve(index.files.size());
+    for (auto& f : index.files) {
+        bool drop = false;
+        if (f.origin == kOriginConfigured) {
+            for (const auto& ref : removed) {
+                if (ref.platform == f.platform && under_any_root(f.path, {ref.root})) {
+                    drop = true;
+                    break;
+                }
+            }
+            if (drop) {
+                const auto it = remaining.find(f.platform);
+                if (it != remaining.end() && under_any_root(f.path, it->second)) drop = false;
+            }
+        }
+        if (!drop) {
+            kept.push_back(std::move(f));
+            continue;
+        }
+        dropped.insert(f.path);
+        r.removed_paths.push_back(f.path);
+    }
+    if (dropped.empty()) return r;
+    r.removed_files = dropped.size();
+    index.files = std::move(kept);
+    index.rebuild_path_map();
+
+    // One dump can serve several titles: every title that listed a dropped
+    // path loses it and picks its preferred path again.
+    std::vector<LibraryTitleBind> binds;
+    for (auto& b : index.titles) {
+        const size_t before = b.paths.size();
+        b.paths.erase(std::remove_if(b.paths.begin(), b.paths.end(),
+                                     [&](const std::string& p) { return dropped.count(p) > 0; }),
+                      b.paths.end());
+        const bool touched = b.paths.size() != before || dropped.count(b.preferred_path) > 0;
+        if (touched) {
+            ++r.titles_rebound;
+            if (b.paths.empty()) {
+                ++r.removed_title_binds; // nothing left: the title is no longer ready
+                continue;
+            }
+            std::sort(b.paths.begin(), b.paths.end(), [](const std::string& a, const std::string& c) {
+                const int ra = rom_path_rank(lower_ext_str(a));
+                const int rc = rom_path_rank(lower_ext_str(c));
+                if (ra != rc) return ra < rc;
+                return a < c;
+            });
+            b.preferred_path = b.paths.front();
+        }
+        binds.push_back(std::move(b));
+    }
+    index.titles = std::move(binds);
+    return r;
 }
 
 std::size_t catalog_titles_without_rom(const LibraryIndex& index, const Catalog& catalog,
