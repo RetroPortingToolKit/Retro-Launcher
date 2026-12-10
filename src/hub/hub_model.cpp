@@ -2015,7 +2015,7 @@ bool HubModel::start_job(HubJob j, const std::string& title_id, bool force_boxar
                     auto cr = sync_remote_catalog(paths, cfg, true);
                     if (cr.ok) {
                         try {
-                            catalog = load_catalog(paths.catalog_dir);
+                            catalog = load_catalog(resolve_catalog_dir({}, {}, &paths));
                             apply_core_titles();
                             catalog_downloaded = !cr.skipped;
                         } catch (const std::exception& e) {
@@ -2345,7 +2345,7 @@ bool HubModel::start_job(HubJob j, const std::string& title_id, bool force_boxar
                     bool catalog_downloaded = false;
                     if (cr.ok && !cr.skipped) {
                         try {
-                            catalog = load_catalog(paths.catalog_dir);
+                            catalog = load_catalog(resolve_catalog_dir({}, {}, &paths));
                             apply_core_titles();
                             catalog_downloaded = true;
                         } catch (const std::exception& e) {
@@ -2626,7 +2626,7 @@ bool HubModel::start_job(HubJob j, const std::string& title_id, bool force_boxar
                     break;
                 }
                 try {
-                    catalog = load_catalog(paths.catalog_dir);
+                    catalog = load_catalog(resolve_catalog_dir({}, {}, &paths));
                             apply_core_titles();
                     append_log("Catalog loaded: " + paths.catalog_dir.string() + " (" +
                                std::to_string(catalog.titles.size()) + " titles)");
