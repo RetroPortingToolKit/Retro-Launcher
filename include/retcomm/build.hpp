@@ -110,6 +110,10 @@ PackEnsureResult ensure_source_tree(const Paths& paths, const Title& title,
 // "unknown" pin keeps the bare tag.
 std::string harvested_sdk_slot_name(const std::string& tag, const std::string& engine_pin);
 
+// True when a psxrecomp config is a program set's set.toml (it has a [set]
+// table): several discs that boot different programs, built as one install.
+bool is_program_set_config(const fs::path& config);
+
 // Local generate + cmake + stage into releases/build-<ref>/ + install.json.
 InstallResult build_title(const Paths& paths, const Title& title, const BuildOptions& opts = {});
 

@@ -1053,6 +1053,9 @@ fs::path gba_out_dir(const Title& title, const fs::path& src_root) {
 
 bool psx_generated_ready(const fs::path& src_root) {
     std::error_code ec;
+    // A set's generate writes this marker last, after every program.
+    if (is_program_set_config(src_root / "set.toml"))
+        return fs::is_regular_file(src_root / "generated" / "program_set.generated", ec);
     const fs::path game_gen = src_root / "generated";
     if (!fs::is_directory(game_gen, ec)) return false;
     bool game_ok = false;
@@ -3668,6 +3671,53 @@ std::string read_game_version_pin(const fs::path& path) {
     return line.substr(i);
 }
 
+// The library's file for each disc of `title`, by 1-based position
+// (rom_identity.discs), the cue when one sits beside the dump.
+std::vector<std::pair<int, fs::path>> library_set_discs(const Paths& paths, const Title& title) {
+    std::vector<std::pair<int, fs::path>> out;
+    const LibraryIndex idx = load_library_index(paths.library_index_path);
+    auto has = [](const std::vector<std::string>& want, const std::string& got) {
+        return !want.empty() && !got.empty() &&
+               std::find(want.begin(), want.end(), got) != want.end();
+    };
+    for (const auto& d : title.rom_identity.discs) {
+        for (const auto& f : idx.files) {
+            if (f.title_id != title.id) continue;
+            if (!has(d.crc32, f.crc32) && !has(d.md5, f.md5) && !has(d.sha1, f.sha1) &&
+                !has(d.sha256, f.sha256))
+                continue;
+            const fs::path cue = companion_cue_for_disc_dump(f.path);
+            out.emplace_back(d.index, cue.empty() ? fs::path(f.path) : cue);
+            break;
+        }
+    }
+    return out;
+}
+
+// A program set's rebuild joins every program into one folder (one executable
+// per program, one saves/ and settings): that folder is the product, so it is
+// staged whole. `launch_name` (the first program) must be in it.
+bool stage_program_set_output(const fs::path& set_out, const std::string& launch_name,
+                              const fs::path& release_dir, std::string* error) {
+    std::error_code ec;
+    if (launch_name.empty() || !fs::is_regular_file(set_out / launch_name, ec)) {
+        if (error) *error = "launch binary not found after the set's rebuild: " +
+                            (set_out / launch_name).string();
+        return false;
+    }
+    const fs::path staging =
+        release_dir.parent_path() / (release_dir.filename().string() + ".build-staging");
+    fs::remove_all(staging, ec);
+    fs::create_directories(staging.parent_path(), ec);
+    fs::copy(set_out, staging, fs::copy_options::recursive | fs::copy_options::overwrite_existing,
+             ec);
+    if (ec) {
+        if (error) *error = "copy the set's folder: " + ec.message();
+        return false;
+    }
+    return promote_staging_to_release(staging, release_dir, error);
+}
+
 bool stage_build_output(const fs::path& src_root, const fs::path& build_dir,
                         const std::string& launch_name, const fs::path& release_dir,
                         const std::string& game_config_rel, std::string* error) {
@@ -3823,6 +3873,23 @@ std::string first_digest(const std::vector<std::string>& v) {
 }
 
 } // namespace
+
+// A psxrecomp set (several discs that boot different programs, Resident Evil
+// 2) is configured by a set.toml with a [set] table. Its generate and rebuild
+// run once per program inside the engine's own CLI.
+bool is_program_set_config(const fs::path& config) {
+    std::ifstream in(config);
+    std::string line;
+    while (std::getline(in, line)) {
+        const auto hash = line.find('#');
+        if (hash != std::string::npos) line.resize(hash);
+        const auto b = line.find_first_not_of(" \t\r");
+        const auto e = line.find_last_not_of(" \t\r");
+        if (b != std::string::npos && line.substr(b, e - b + 1) == "[set]") return true;
+    }
+    return false;
+}
+
 
 std::string harvested_sdk_slot_name(const std::string& tag, const std::string& engine_pin) {
     std::string slot = sanitize_tag(tag.empty() ? "embedded" : tag);
@@ -4736,6 +4803,15 @@ InstallResult build_title(const Paths& paths_in, const Title& title, const Build
             gen_args.push_back(src.root.string());
             gen_args.push_back("--disc");
             gen_args.push_back(opts.rom_path.string());
+            // A program set generates every program, so it needs every disc:
+            // disc 1 is --disc, the others come from the library index.
+            if (is_program_set_config(src.root / cfg)) {
+                for (const auto& [position, path] : library_set_discs(paths, title)) {
+                    if (position < 2) continue;
+                    gen_args.push_back("--set-disc");
+                    gen_args.push_back(std::to_string(position) + "=" + path.string());
+                }
+            }
             gen_args.push_back("--json-progress");
             // Prefer a retail dump from the BIOS index / hub dropdown; OpenBIOS is
             // the fallback when use_openbios is set or no dump was provided.
@@ -4898,301 +4974,341 @@ InstallResult build_title(const Paths& paths_in, const Title& title, const Build
         fs::remove_all(build_dir, ec);
     }
     std::string cmake_log;
-    std::vector<std::string> conf = {"cmake", "-S", src.root.string(), "-B",
-                                     build_dir.string()};
-    // Single-config generators need CMAKE_BUILD_TYPE for Release defines
-    // (e.g. PSX_GAME_VERSION from the tag, not "dev").
-    if (!title.build.cmake.config.empty()) {
-        conf.push_back("-DCMAKE_BUILD_TYPE=" + title.build.cmake.config);
-    }
-    // Always pass -DPSX_GAME_VERSION from the title VERSION pin so a sticky
-    // CMakeCache cannot keep an older lobby filter after VERSION is bumped.
-    {
-        const std::string pin = read_game_version_pin(src.root / "VERSION");
-        if (!pin.empty())
-            conf.push_back("-DPSX_GAME_VERSION=" + pin);
-    }
-    // Catalog netplay titles: ensure recomp-net is linked even if the game
-    // CMakeLists forgot to opt into PSX_NETPLAY (framework default is OFF).
-    if (title.supports_netplay()) {
-        conf.push_back("-DPSX_NETPLAY=ON");
-    }
-    // Prefer Ninja when the toolchain pack provides it. On Windows, a prior
-    // failed configure often leaves CMakeCache.txt stuck on "NMake Makefiles"
-    // with no compiler — wipe that and force Ninja + clang from the pack.
-    // Also wipe when CMAKE_*_COMPILER still points at a missing/broken path
-    // (e.g. toolchains/cmake-clang-v1/latest after a pack bump) — cmake will
-    // not honor a new -DCMAKE_C_COMPILER over a locked cache entry.
-    {
-        const fs::path cache_file = build_dir / "CMakeCache.txt";
-        if (cmake_cache_paths_stale(cache_file, src.root, build_dir)) {
-            progress(opts.on_progress,
-                     "Replacing cmake cache (source/build path moved)…", 0.54f);
-            fs::remove_all(build_dir, ec);
+    // A program set: the engine's rebuild builds every program and joins them
+    // into one folder (program_set.rebuild_set); no cmake of the set root here.
+    const std::string psx_cfg =
+        title.build.generate.config.empty() ? "game.toml" : title.build.generate.config;
+    const bool program_set = engine == "psxrecomp" && is_program_set_config(src.root / psx_cfg);
+    const fs::path set_out = src.root / "build-release";
+    if (program_set) {
+        progress(opts.on_progress, "Building every program of the set…", 0.6f);
+        const fs::path python_exe = resolve_python(paths, tc.root);
+        if (python_exe.empty()) {
+            result.message = "No usable Python interpreter for the set's rebuild";
+            return result;
         }
-        if (cmake_cache_has_latest_tool_paths(cache_file)) {
-            progress(opts.on_progress,
-                     "Replacing cmake cache (toolchain paths used …/latest/…)…", 0.54f);
-            fs::remove_all(build_dir, ec);
-        }
-#if defined(_WIN32)
-        else if (cmake_build_has_broken_rc_compiler_file(build_dir)) {
-            progress(opts.on_progress,
-                     "Replacing cmake cache (broken CMAKE_RC_COMPILER backslash path)…",
-                     0.54f);
-            fs::remove_all(build_dir, ec);
-        }
-#endif
-        const bool have_ninja =
-            !path_prefix.empty() &&
-            (fs::exists(path_prefix / "ninja", ec) || fs::exists(path_prefix / "ninja.exe", ec));
-#if defined(_WIN32)
-        const fs::path clang_c =
-            fs::exists(path_prefix / "clang.exe", ec) ? (path_prefix / "clang.exe")
-            : fs::exists(path_prefix / "clang", ec)     ? (path_prefix / "clang")
-                                                       : fs::path{};
-        const fs::path clang_cxx =
-            fs::exists(path_prefix / "clang++.exe", ec) ? (path_prefix / "clang++.exe")
-            : fs::exists(path_prefix / "clang++", ec)     ? (path_prefix / "clang++")
-                                                         : fs::path{};
-        const fs::path windres =
-            fs::exists(path_prefix / "windres.exe", ec) ? (path_prefix / "windres.exe")
-            : fs::exists(path_prefix / "llvm-windres.exe", ec)
-                ? (path_prefix / "llvm-windres.exe")
-            : fs::exists(path_prefix / "llvm-rc.exe", ec) ? (path_prefix / "llvm-rc.exe")
-            : fs::exists(path_prefix / "windres", ec)       ? (path_prefix / "windres")
-                                                           : fs::path{};
-        if (have_ninja) {
-            const std::string cached_gen = read_cmake_cache_generator(cache_file);
-            if (!cached_gen.empty() && cached_gen != "Ninja") {
-                progress(opts.on_progress,
-                         "Replacing cmake generator \"" + cached_gen + "\" with Ninja…", 0.54f);
-                fs::remove_all(build_dir, ec);
-            }
-            conf.push_back("-G");
-            conf.push_back("Ninja");
-            const fs::path ninja_exe = fs::exists(path_prefix / "ninja.exe", ec)
-                                          ? (path_prefix / "ninja.exe")
-                                          : (path_prefix / "ninja");
-            conf.push_back("-DCMAKE_MAKE_PROGRAM=" + path_to_cmake_arg(ninja_exe));
-        } else if (opts.on_output) {
-            opts.on_output(
-                "warning: ninja.exe not found under toolchain bin — cmake may pick "
-                "NMake Makefiles (install/update cmake-clang-v1)");
-        }
-        if (cmake_cache_compilers_stale(cache_file, clang_c, clang_cxx)) {
-            progress(opts.on_progress,
-                     "Replacing cmake cache (stale / missing pack compiler path)…", 0.54f);
-            fs::remove_all(build_dir, ec);
-        }
-        if (!clang_c.empty())
-            conf.push_back("-DCMAKE_C_COMPILER=" + path_to_cmake_arg(clang_c));
-        if (!clang_cxx.empty())
-            conf.push_back("-DCMAKE_CXX_COMPILER=" + path_to_cmake_arg(clang_cxx));
-        // Pin RC so enable_language(RC) / find_program do not pick …/latest/bin/windres
-        // from the user login PATH (junction) while C/CXX use the versioned pack.
-        if (!windres.empty())
-            conf.push_back("-DCMAKE_RC_COMPILER=" + path_to_cmake_arg(windres));
-#else
-        const bool fresh_build = !fs::exists(cache_file, ec);
-        if (fresh_build && have_ninja) {
-            conf.push_back("-G");
-            conf.push_back("Ninja");
-        }
-        // 1.0.12+: jammy sysroot so find_package(OpenGL) / headers work on SteamOS.
-        // Older game trees' runtime.cmake still find_path(vulkan) on the host
-        // (/usr/include) then compile with --sysroot → vulkan.h not found.
-        // Force the software stub unless Vulkan headers live in the sysroot or
-        // VULKAN_SDK (explicit -I outside sysroot is OK for the SDK case).
-        {
-            const fs::path pack = path_prefix.parent_path();
-            const fs::path sysroot = pack / "sysroot";
-            std::error_code sec;
-            if (!pack.empty() && fs::is_directory(sysroot / "usr" / "include", sec)) {
-                conf.push_back("-DCMAKE_SYSROOT=" + sysroot.string());
-                const bool vk_in_sysroot =
-                    fs::is_regular_file(sysroot / "usr" / "include" / "vulkan" /
-                                            "vulkan.h",
-                                        sec) ||
-                    fs::is_regular_file(sysroot / "include" / "vulkan" / "vulkan.h",
-                                        sec);
-                bool vk_sdk_ok = false;
-                if (const char* sdk = std::getenv("VULKAN_SDK"); sdk && *sdk) {
-                    const fs::path sp(sdk);
-                    vk_sdk_ok =
-                        fs::is_regular_file(sp / "include" / "vulkan" / "vulkan.h",
-                                            sec) ||
-                        fs::is_regular_file(sp / "Include" / "vulkan" / "vulkan.h",
-                                            sec);
-                }
-                if (!vk_in_sysroot && !vk_sdk_ok) {
-                    conf.push_back("-DPSX_ENABLE_VULKAN=OFF");
-                    // Stale caches from a host-Vulkan configure keep
-                    // PSX_HAVE_VULKAN=1 / _vk_inc=/usr/include until wiped.
-                    const std::string cached_vk =
-                        read_cmake_cache_entry(cache_file, "PSX_ENABLE_VULKAN");
-                    const std::string cached_inc =
-                        read_cmake_cache_entry(cache_file, "_vk_inc");
-                    const bool stale_vk =
-                        cached_vk == "ON" ||
-                        (!cached_inc.empty() &&
-                         cached_inc.find(sysroot.string()) == std::string::npos &&
-                         cached_inc.find("VULKAN") == std::string::npos);
-                    // Also catch bare /usr/include (common find_path result).
-                    const bool host_vk_inc =
-                        cached_inc == "/usr/include" ||
-                        cached_inc.rfind("/usr/include", 0) == 0;
-                    if (stale_vk || host_vk_inc) {
-                        progress(opts.on_progress,
-                                 "Replacing cmake cache (host Vulkan vs pack "
-                                 "sysroot)…",
-                                 0.54f);
-                        fs::remove_all(build_dir, ec);
-                    }
-                }
-            }
-        }
-#endif
-    }
-
-    // Prefer pack ccache when present — survives build/ wipes and path moves.
-    // Also covers titles whose vendored runtime.cmake predates auto-detect.
-    {
-        std::error_code lec;
-        fs::path ccache;
-        if (fs::exists(path_prefix / "ccache.exe", lec))
-            ccache = path_prefix / "ccache.exe";
-        else if (fs::exists(path_prefix / "ccache", lec))
-            ccache = path_prefix / "ccache";
-        if (!ccache.empty()) {
-#if defined(_WIN32)
-            const std::string ccache_s = path_to_cmake_arg(ccache);
-#else
-            const std::string ccache_s = ccache.string();
-#endif
-            conf.push_back("-DCMAKE_C_COMPILER_LAUNCHER=" + ccache_s);
-            conf.push_back("-DCMAKE_CXX_COMPILER_LAUNCHER=" + ccache_s);
-        }
-    }
-
-    const json configure_want =
-        make_cmake_configure_stamp(conf, tc.tag, path_prefix, src.root, build_rel);
-    const bool skip_configure =
-        !opts.force_generate && cmake_build_tree_ready(build_dir) &&
-        cmake_configure_stamp_matches(configure_stamp_path, configure_want);
-
-    const auto stream_cli = [&](const std::string& line) {
-        if (opts.on_output) opts.on_output(line);
-    };
-    auto tc_cmake_env = toolchain_cmake_env(path_prefix);
-    int build_jobs = 1;
-    {
-        const AppConfig ccache_cfg = load_app_config(paths.config_path);
-        const auto cc_env = shared_ccache_env(paths, ccache_cfg);
-        tc_cmake_env.insert(tc_cmake_env.end(), cc_env.begin(), cc_env.end());
-        // Settings → Builds and caches → Build jobs (0 = half the CPUs).
-        build_jobs = effective_build_jobs(ccache_cfg.build_jobs);
-        tc_cmake_env.emplace_back("CMAKE_BUILD_PARALLEL_LEVEL", std::to_string(build_jobs));
-    }
-
-    if (skip_configure) {
-        progress(opts.on_progress, "Reusing cmake configure (inputs unchanged)…", 0.55f);
-        if (opts.on_output)
-            opts.on_output("note: skipped cmake -S/-B (stamp match under " +
-                           configure_stamp_path.string() + ")");
-    } else {
-        progress(opts.on_progress, "Configuring cmake…", 0.55f);
-        if (opts.on_output) {
-            std::ostringstream cmd_preview;
-            for (size_t i = 0; i < conf.size(); ++i) {
-                if (i) cmd_preview << ' ';
-                cmd_preview << conf[i];
-            }
-            opts.on_output("$ " + cmd_preview.str());
-        }
-        const int crc_rc =
-            run_with_path(conf, src.root, path_prefix, &cmake_log, stream_cli, tc_cmake_env);
-        if (crc_rc != 0) {
+        auto set_env = toolchain_cmake_env(path_prefix);
+        const AppConfig set_cfg = load_app_config(paths.config_path);
+        const auto cc_env = shared_ccache_env(paths, set_cfg);
+        set_env.insert(set_env.end(), cc_env.begin(), cc_env.end());
+        set_env.emplace_back("CMAKE_BUILD_PARALLEL_LEVEL",
+                             std::to_string(effective_build_jobs(set_cfg.build_jobs)));
+        const std::vector<std::string> rb_args = {python_exe.string(), cli.string(), "rebuild",
+                                                  "--config", psx_cfg, "--build-dir",
+                                                  set_out.string()};
+        if (opts.on_output) opts.on_output("$ " + python_exe.string() + " " + cli.string() +
+                                           " rebuild --config " + psx_cfg + " --build-dir " +
+                                           set_out.string());
+        const int rb_rc = run_with_path(
+            rb_args, src.root, path_prefix, &cmake_log,
+            [&](const std::string& line) {
+                if (opts.on_output && (line.empty() || line[0] != '{')) opts.on_output(line);
+            },
+            set_env);
+        if (rb_rc != 0) {
             result.message = fail_with_log(
-                "cmake configure failed (exit " + std::to_string(crc_rc) + ")", cmake_log,
+                "the set's rebuild failed (exit " + std::to_string(rb_rc) + ")", cmake_log,
                 opts.on_output);
             return result;
         }
-        write_cmake_configure_stamp(configure_stamp_path, configure_want);
-    }
-
-    progress(opts.on_progress, "Building " + title.build.cmake.target + "…", 0.65f);
-    cmake_log.clear();
-    std::vector<std::string> build_args = {"cmake", "--build", build_dir.string(), "--target",
-                                           title.build.cmake.target};
-    if (!title.build.cmake.config.empty()) {
-        build_args.push_back("--config");
-        build_args.push_back(title.build.cmake.config);
-    }
-    build_args.push_back("-j");
-    build_args.push_back(std::to_string(build_jobs));
-    if (opts.on_output) {
-        std::ostringstream cmd_preview;
-        for (size_t i = 0; i < build_args.size(); ++i) {
-            if (i) cmd_preview << ' ';
-            cmd_preview << build_args[i];
+    } else {
+        std::vector<std::string> conf = {"cmake", "-S", src.root.string(), "-B",
+                                         build_dir.string()};
+        // Single-config generators need CMAKE_BUILD_TYPE for Release defines
+        // (e.g. PSX_GAME_VERSION from the tag, not "dev").
+        if (!title.build.cmake.config.empty()) {
+            conf.push_back("-DCMAKE_BUILD_TYPE=" + title.build.cmake.config);
         }
-        opts.on_output("$ " + cmd_preview.str());
-    }
-    const int build_rc = run_with_path(build_args, src.root, path_prefix, &cmake_log,
-                                       stream_cli, tc_cmake_env);
-    if (build_rc != 0) {
-        result.message = fail_with_log(
-            "cmake build failed (exit " + std::to_string(build_rc) + ")", cmake_log,
-            opts.on_output);
-        return result;
-    }
-
-    // A manifest can name a target that builds fine yet never produces the
-    // launch binary: super-metroid-snes shipped with cmake.target
-    // "sm_render_capture", a render test tool, so every install compiled seven
-    // objects and died at staging with "launch binary not found". CMake
-    // targets are conventionally named after the executable they produce, so
-    // before giving up build the target carrying the launch binary's name.
-    // The manifest is still wrong — say so in the log so it gets fixed.
-    {
-        const std::string launch = title.launch_binary_for_host();
-        std::string launch_target = launch;
-        if (launch_target.size() > 4) {
-            std::string ext = launch_target.substr(launch_target.size() - 4);
-            for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (ext == ".exe") launch_target.resize(launch_target.size() - 4);
+        // Always pass -DPSX_GAME_VERSION from the title VERSION pin so a sticky
+        // CMakeCache cannot keep an older lobby filter after VERSION is bumped.
+        {
+            const std::string pin = read_game_version_pin(src.root / "VERSION");
+            if (!pin.empty())
+                conf.push_back("-DPSX_GAME_VERSION=" + pin);
         }
-        const bool have_binary = !launch.empty() &&
-                                 (!find_named_file(build_dir, launch).empty() ||
-                                  !find_named_file(build_dir / "Release", launch).empty());
-        if (!launch.empty() && !have_binary && launch_target != title.build.cmake.target) {
-            const std::string note = "catalog cmake.target '" + title.build.cmake.target +
-                                     "' built but produced no " + launch +
-                                     " — building target '" + launch_target +
-                                     "' instead (fix the title manifest)";
-            progress(opts.on_progress, "Building " + launch_target + "…", 0.7f);
-            if (opts.on_output) opts.on_output("warning: " + note);
-            std::vector<std::string> retry_args = {"cmake", "--build", build_dir.string(),
-                                                   "--target", launch_target};
-            if (!title.build.cmake.config.empty()) {
-                retry_args.push_back("--config");
-                retry_args.push_back(title.build.cmake.config);
+        // Catalog netplay titles: ensure recomp-net is linked even if the game
+        // CMakeLists forgot to opt into PSX_NETPLAY (framework default is OFF).
+        if (title.supports_netplay()) {
+            conf.push_back("-DPSX_NETPLAY=ON");
+        }
+        // Prefer Ninja when the toolchain pack provides it. On Windows, a prior
+        // failed configure often leaves CMakeCache.txt stuck on "NMake Makefiles"
+        // with no compiler — wipe that and force Ninja + clang from the pack.
+        // Also wipe when CMAKE_*_COMPILER still points at a missing/broken path
+        // (e.g. toolchains/cmake-clang-v1/latest after a pack bump) — cmake will
+        // not honor a new -DCMAKE_C_COMPILER over a locked cache entry.
+        {
+            const fs::path cache_file = build_dir / "CMakeCache.txt";
+            if (cmake_cache_paths_stale(cache_file, src.root, build_dir)) {
+                progress(opts.on_progress,
+                         "Replacing cmake cache (source/build path moved)…", 0.54f);
+                fs::remove_all(build_dir, ec);
             }
-            retry_args.push_back("-j");
-            retry_args.push_back(std::to_string(build_jobs));
-            cmake_log.clear();
-            const int retry_rc = run_with_path(retry_args, src.root, path_prefix, &cmake_log,
-                                               stream_cli, tc_cmake_env);
-            if (retry_rc != 0) {
+            if (cmake_cache_has_latest_tool_paths(cache_file)) {
+                progress(opts.on_progress,
+                         "Replacing cmake cache (toolchain paths used …/latest/…)…", 0.54f);
+                fs::remove_all(build_dir, ec);
+            }
+    #if defined(_WIN32)
+            else if (cmake_build_has_broken_rc_compiler_file(build_dir)) {
+                progress(opts.on_progress,
+                         "Replacing cmake cache (broken CMAKE_RC_COMPILER backslash path)…",
+                         0.54f);
+                fs::remove_all(build_dir, ec);
+            }
+    #endif
+            const bool have_ninja =
+                !path_prefix.empty() &&
+                (fs::exists(path_prefix / "ninja", ec) || fs::exists(path_prefix / "ninja.exe", ec));
+    #if defined(_WIN32)
+            const fs::path clang_c =
+                fs::exists(path_prefix / "clang.exe", ec) ? (path_prefix / "clang.exe")
+                : fs::exists(path_prefix / "clang", ec)     ? (path_prefix / "clang")
+                                                           : fs::path{};
+            const fs::path clang_cxx =
+                fs::exists(path_prefix / "clang++.exe", ec) ? (path_prefix / "clang++.exe")
+                : fs::exists(path_prefix / "clang++", ec)     ? (path_prefix / "clang++")
+                                                             : fs::path{};
+            const fs::path windres =
+                fs::exists(path_prefix / "windres.exe", ec) ? (path_prefix / "windres.exe")
+                : fs::exists(path_prefix / "llvm-windres.exe", ec)
+                    ? (path_prefix / "llvm-windres.exe")
+                : fs::exists(path_prefix / "llvm-rc.exe", ec) ? (path_prefix / "llvm-rc.exe")
+                : fs::exists(path_prefix / "windres", ec)       ? (path_prefix / "windres")
+                                                               : fs::path{};
+            if (have_ninja) {
+                const std::string cached_gen = read_cmake_cache_generator(cache_file);
+                if (!cached_gen.empty() && cached_gen != "Ninja") {
+                    progress(opts.on_progress,
+                             "Replacing cmake generator \"" + cached_gen + "\" with Ninja…", 0.54f);
+                    fs::remove_all(build_dir, ec);
+                }
+                conf.push_back("-G");
+                conf.push_back("Ninja");
+                const fs::path ninja_exe = fs::exists(path_prefix / "ninja.exe", ec)
+                                              ? (path_prefix / "ninja.exe")
+                                              : (path_prefix / "ninja");
+                conf.push_back("-DCMAKE_MAKE_PROGRAM=" + path_to_cmake_arg(ninja_exe));
+            } else if (opts.on_output) {
+                opts.on_output(
+                    "warning: ninja.exe not found under toolchain bin — cmake may pick "
+                    "NMake Makefiles (install/update cmake-clang-v1)");
+            }
+            if (cmake_cache_compilers_stale(cache_file, clang_c, clang_cxx)) {
+                progress(opts.on_progress,
+                         "Replacing cmake cache (stale / missing pack compiler path)…", 0.54f);
+                fs::remove_all(build_dir, ec);
+            }
+            if (!clang_c.empty())
+                conf.push_back("-DCMAKE_C_COMPILER=" + path_to_cmake_arg(clang_c));
+            if (!clang_cxx.empty())
+                conf.push_back("-DCMAKE_CXX_COMPILER=" + path_to_cmake_arg(clang_cxx));
+            // Pin RC so enable_language(RC) / find_program do not pick …/latest/bin/windres
+            // from the user login PATH (junction) while C/CXX use the versioned pack.
+            if (!windres.empty())
+                conf.push_back("-DCMAKE_RC_COMPILER=" + path_to_cmake_arg(windres));
+    #else
+            const bool fresh_build = !fs::exists(cache_file, ec);
+            if (fresh_build && have_ninja) {
+                conf.push_back("-G");
+                conf.push_back("Ninja");
+            }
+            // 1.0.12+: jammy sysroot so find_package(OpenGL) / headers work on SteamOS.
+            // Older game trees' runtime.cmake still find_path(vulkan) on the host
+            // (/usr/include) then compile with --sysroot → vulkan.h not found.
+            // Force the software stub unless Vulkan headers live in the sysroot or
+            // VULKAN_SDK (explicit -I outside sysroot is OK for the SDK case).
+            {
+                const fs::path pack = path_prefix.parent_path();
+                const fs::path sysroot = pack / "sysroot";
+                std::error_code sec;
+                if (!pack.empty() && fs::is_directory(sysroot / "usr" / "include", sec)) {
+                    conf.push_back("-DCMAKE_SYSROOT=" + sysroot.string());
+                    const bool vk_in_sysroot =
+                        fs::is_regular_file(sysroot / "usr" / "include" / "vulkan" /
+                                                "vulkan.h",
+                                            sec) ||
+                        fs::is_regular_file(sysroot / "include" / "vulkan" / "vulkan.h",
+                                            sec);
+                    bool vk_sdk_ok = false;
+                    if (const char* sdk = std::getenv("VULKAN_SDK"); sdk && *sdk) {
+                        const fs::path sp(sdk);
+                        vk_sdk_ok =
+                            fs::is_regular_file(sp / "include" / "vulkan" / "vulkan.h",
+                                                sec) ||
+                            fs::is_regular_file(sp / "Include" / "vulkan" / "vulkan.h",
+                                                sec);
+                    }
+                    if (!vk_in_sysroot && !vk_sdk_ok) {
+                        conf.push_back("-DPSX_ENABLE_VULKAN=OFF");
+                        // Stale caches from a host-Vulkan configure keep
+                        // PSX_HAVE_VULKAN=1 / _vk_inc=/usr/include until wiped.
+                        const std::string cached_vk =
+                            read_cmake_cache_entry(cache_file, "PSX_ENABLE_VULKAN");
+                        const std::string cached_inc =
+                            read_cmake_cache_entry(cache_file, "_vk_inc");
+                        const bool stale_vk =
+                            cached_vk == "ON" ||
+                            (!cached_inc.empty() &&
+                             cached_inc.find(sysroot.string()) == std::string::npos &&
+                             cached_inc.find("VULKAN") == std::string::npos);
+                        // Also catch bare /usr/include (common find_path result).
+                        const bool host_vk_inc =
+                            cached_inc == "/usr/include" ||
+                            cached_inc.rfind("/usr/include", 0) == 0;
+                        if (stale_vk || host_vk_inc) {
+                            progress(opts.on_progress,
+                                     "Replacing cmake cache (host Vulkan vs pack "
+                                     "sysroot)…",
+                                     0.54f);
+                            fs::remove_all(build_dir, ec);
+                        }
+                    }
+                }
+            }
+    #endif
+        }
+
+        // Prefer pack ccache when present — survives build/ wipes and path moves.
+        // Also covers titles whose vendored runtime.cmake predates auto-detect.
+        {
+            std::error_code lec;
+            fs::path ccache;
+            if (fs::exists(path_prefix / "ccache.exe", lec))
+                ccache = path_prefix / "ccache.exe";
+            else if (fs::exists(path_prefix / "ccache", lec))
+                ccache = path_prefix / "ccache";
+            if (!ccache.empty()) {
+    #if defined(_WIN32)
+                const std::string ccache_s = path_to_cmake_arg(ccache);
+    #else
+                const std::string ccache_s = ccache.string();
+    #endif
+                conf.push_back("-DCMAKE_C_COMPILER_LAUNCHER=" + ccache_s);
+                conf.push_back("-DCMAKE_CXX_COMPILER_LAUNCHER=" + ccache_s);
+            }
+        }
+
+        const json configure_want =
+            make_cmake_configure_stamp(conf, tc.tag, path_prefix, src.root, build_rel);
+        const bool skip_configure =
+            !opts.force_generate && cmake_build_tree_ready(build_dir) &&
+            cmake_configure_stamp_matches(configure_stamp_path, configure_want);
+
+        const auto stream_cli = [&](const std::string& line) {
+            if (opts.on_output) opts.on_output(line);
+        };
+        auto tc_cmake_env = toolchain_cmake_env(path_prefix);
+        int build_jobs = 1;
+        {
+            const AppConfig ccache_cfg = load_app_config(paths.config_path);
+            const auto cc_env = shared_ccache_env(paths, ccache_cfg);
+            tc_cmake_env.insert(tc_cmake_env.end(), cc_env.begin(), cc_env.end());
+            // Settings → Builds and caches → Build jobs (0 = half the CPUs).
+            build_jobs = effective_build_jobs(ccache_cfg.build_jobs);
+            tc_cmake_env.emplace_back("CMAKE_BUILD_PARALLEL_LEVEL", std::to_string(build_jobs));
+        }
+
+        if (skip_configure) {
+            progress(opts.on_progress, "Reusing cmake configure (inputs unchanged)…", 0.55f);
+            if (opts.on_output)
+                opts.on_output("note: skipped cmake -S/-B (stamp match under " +
+                               configure_stamp_path.string() + ")");
+        } else {
+            progress(opts.on_progress, "Configuring cmake…", 0.55f);
+            if (opts.on_output) {
+                std::ostringstream cmd_preview;
+                for (size_t i = 0; i < conf.size(); ++i) {
+                    if (i) cmd_preview << ' ';
+                    cmd_preview << conf[i];
+                }
+                opts.on_output("$ " + cmd_preview.str());
+            }
+            const int crc_rc =
+                run_with_path(conf, src.root, path_prefix, &cmake_log, stream_cli, tc_cmake_env);
+            if (crc_rc != 0) {
                 result.message = fail_with_log(
-                    "catalog cmake.target '" + title.build.cmake.target +
-                        "' does not produce " + launch + ", and building target '" +
-                        launch_target + "' failed (exit " + std::to_string(retry_rc) + ")",
-                    cmake_log, opts.on_output);
+                    "cmake configure failed (exit " + std::to_string(crc_rc) + ")", cmake_log,
+                    opts.on_output);
                 return result;
             }
+            write_cmake_configure_stamp(configure_stamp_path, configure_want);
         }
+
+        progress(opts.on_progress, "Building " + title.build.cmake.target + "…", 0.65f);
+        cmake_log.clear();
+        std::vector<std::string> build_args = {"cmake", "--build", build_dir.string(), "--target",
+                                               title.build.cmake.target};
+        if (!title.build.cmake.config.empty()) {
+            build_args.push_back("--config");
+            build_args.push_back(title.build.cmake.config);
+        }
+        build_args.push_back("-j");
+        build_args.push_back(std::to_string(build_jobs));
+        if (opts.on_output) {
+            std::ostringstream cmd_preview;
+            for (size_t i = 0; i < build_args.size(); ++i) {
+                if (i) cmd_preview << ' ';
+                cmd_preview << build_args[i];
+            }
+            opts.on_output("$ " + cmd_preview.str());
+        }
+        const int build_rc = run_with_path(build_args, src.root, path_prefix, &cmake_log,
+                                           stream_cli, tc_cmake_env);
+        if (build_rc != 0) {
+            result.message = fail_with_log(
+                "cmake build failed (exit " + std::to_string(build_rc) + ")", cmake_log,
+                opts.on_output);
+            return result;
+        }
+
+        // A manifest can name a target that builds fine yet never produces the
+        // launch binary: super-metroid-snes shipped with cmake.target
+        // "sm_render_capture", a render test tool, so every install compiled seven
+        // objects and died at staging with "launch binary not found". CMake
+        // targets are conventionally named after the executable they produce, so
+        // before giving up build the target carrying the launch binary's name.
+        // The manifest is still wrong — say so in the log so it gets fixed.
+        {
+            const std::string launch = title.launch_binary_for_host();
+            std::string launch_target = launch;
+            if (launch_target.size() > 4) {
+                std::string ext = launch_target.substr(launch_target.size() - 4);
+                for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (ext == ".exe") launch_target.resize(launch_target.size() - 4);
+            }
+            const bool have_binary = !launch.empty() &&
+                                     (!find_named_file(build_dir, launch).empty() ||
+                                      !find_named_file(build_dir / "Release", launch).empty());
+            if (!launch.empty() && !have_binary && launch_target != title.build.cmake.target) {
+                const std::string note = "catalog cmake.target '" + title.build.cmake.target +
+                                         "' built but produced no " + launch +
+                                         " — building target '" + launch_target +
+                                         "' instead (fix the title manifest)";
+                progress(opts.on_progress, "Building " + launch_target + "…", 0.7f);
+                if (opts.on_output) opts.on_output("warning: " + note);
+                std::vector<std::string> retry_args = {"cmake", "--build", build_dir.string(),
+                                                       "--target", launch_target};
+                if (!title.build.cmake.config.empty()) {
+                    retry_args.push_back("--config");
+                    retry_args.push_back(title.build.cmake.config);
+                }
+                retry_args.push_back("-j");
+                retry_args.push_back(std::to_string(build_jobs));
+                cmake_log.clear();
+                const int retry_rc = run_with_path(retry_args, src.root, path_prefix, &cmake_log,
+                                                   stream_cli, tc_cmake_env);
+                if (retry_rc != 0) {
+                    result.message = fail_with_log(
+                        "catalog cmake.target '" + title.build.cmake.target +
+                            "' does not produce " + launch + ", and building target '" +
+                            launch_target + "' failed (exit " + std::to_string(retry_rc) + ")",
+                        cmake_log, opts.on_output);
+                    return result;
+                }
+            }
+        }
+
     }
 
     progress(opts.on_progress, "Staging install…", 0.9f);
@@ -5207,8 +5323,9 @@ InstallResult build_title(const Paths& paths_in, const Title& title, const Build
     }
 
     std::string stage_err;
-    if (!stage_build_output(src.root, build_dir, launch_name, release_dir,
-                            title.build.generate.config, &stage_err)) {
+    if (program_set ? !stage_program_set_output(set_out, launch_name, release_dir, &stage_err)
+                    : !stage_build_output(src.root, build_dir, launch_name, release_dir,
+                                          title.build.generate.config, &stage_err)) {
         result.message = stage_err;
         return result;
     }

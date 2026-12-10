@@ -607,6 +607,11 @@ if(RETCOMM_HAVE_SDL3 AND RETCOMM_IMGUI_READY)
         add_executable(retcomm-sdk-slot-test tests/sdk_slot_test.cpp)
         target_link_libraries(retcomm-sdk-slot-test PRIVATE retcomm_core)
         add_test(NAME sdk_slot COMMAND retcomm-sdk-slot-test)
+        # Program sets (catalog launch.programs, build.hpp is_program_set_config).
+        add_executable(retcomm-program-set-test tests/program_set_test.cpp)
+        target_link_libraries(retcomm-program-set-test PRIVATE retcomm_core)
+        add_test(NAME program_set COMMAND retcomm-program-set-test
+            ${CMAKE_CURRENT_BINARY_DIR}/program_set_test.d)
         # Libretro box-art hosts (hub_boxart_urls.hpp): primary, then GitHub.
         add_executable(retro-hub-boxart-urls-test tests/hub_boxart_urls_test.cpp)
         target_include_directories(retro-hub-boxart-urls-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

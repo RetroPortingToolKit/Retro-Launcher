@@ -82,11 +82,33 @@ struct TitleRelease {
     bool allow_prerelease = false;
 };
 
-struct TitleLaunch {
+// One program of a set whose discs boot different programs (Resident Evil 2:
+// Leon on disc 1, Claire on disc 2). The set installs as one folder holding
+// one executable per program; Play starts the program that owns the disc
+// chosen under the button.
+struct TitleProgram {
+    std::string id;          // "leon"
+    std::string name;        // "Leon"
+    std::vector<int> discs;  // 1-based positions in rom_identity.discs
     std::string linux;
     std::string windows;
     std::string macos;
 };
+
+struct TitleLaunch {
+    std::string linux;
+    std::string windows;
+    std::string macos;
+    // Empty for an ordinary title. For a set, programs[0] is the program the
+    // plain launch.<os> names.
+    std::vector<TitleProgram> programs;
+};
+
+// The program that owns disc `position` (1-based), or nullptr when the title is
+// not a set or no program lists that disc.
+const TitleProgram* program_for_disc(const TitleLaunch& launch, int position);
+// The program's binary name for this host ("" when not listed).
+const std::string& program_binary_for_host(const TitleProgram& program);
 
 // Optional recomp-net lobby identity. Omit in JSON when unsupported.
 struct TitleNetplay {
