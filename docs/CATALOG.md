@@ -145,9 +145,12 @@ this contract (`verify_psx_chd`, `src/library/library_index.cpp`):
 8. `disc_serials` and `sizes` pick candidates only; they are never an
    identity.
 9. The generated-code cache key is the track 1 digest, as for a `.bin`.
-10. Rollout: only a title with no `discs` and `track_counts` exactly `[1]`
-    takes a CHD, and the CHD must have one track. `require_cue` is not read.
-    For any other title the CHD stays unbound and the scan log names the rule.
+10. Rollout: a title with no `discs` and `track_counts` exactly `[1]` takes
+    a CHD, and so does a title whose every `discs` entry has `track_counts`
+    exactly `[1]`; there the CHD binds to the one disc whose own `sizes` and
+    digests it matches. The CHD must have one track. `require_cue` is not
+    read. For any other title the CHD stays unbound and the scan log names the
+    rule.
 
 A `.cue` of the same title is preferred over a CHD. Play passes the `.chd`
 to the game. Import and RomM downloads do not take a `.chd` yet.

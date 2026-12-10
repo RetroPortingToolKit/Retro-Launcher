@@ -281,8 +281,17 @@ bool psx_chd_title_eligible(const Title& title, std::string* why) {
         return false;
     };
     if (title.platform != "psx") return refuse(title.id + " is not a psx title");
-    if (!title.rom_identity.discs.empty())
-        return refuse(title.id + " is multi-disc; a CHD stands in for single-disc titles only");
+    // A multi-disc title takes a CHD when every one of its discs is listed as
+    // single-track; verify_psx_chd then binds the CHD to one disc.
+    if (!title.rom_identity.discs.empty()) {
+        for (const auto& d : title.rom_identity.discs) {
+            if (d.track_counts.size() != 1 || d.track_counts.front() != 1)
+                return refuse(title.id + " disc " + std::to_string(d.index) +
+                              " is not listed as single-track; a CHD stands in for "
+                              "single-track discs only");
+        }
+        return true;
+    }
     const auto& counts = title.rom_identity.track_counts;
     if (counts.size() != 1 || counts.front() != 1)
         return refuse(title.id + " is not listed as single-track; a CHD stands in for "
@@ -299,6 +308,24 @@ bool verify_psx_chd(const PsxChdFacts& facts, const Title& title, std::string* w
     if (facts.track_count != 1)
         return refuse("the CHD has " + std::to_string(facts.track_count) + " tracks, " +
                       title.id + " has 1");
+    // Multi-disc: the size and the digests must both be one disc's own.
+    if (!title.rom_identity.discs.empty()) {
+        for (const auto& d : title.rom_identity.discs) {
+            RomIdentity one;
+            one.crc32 = d.crc32;
+            one.md5 = d.md5;
+            one.sha1 = d.sha1;
+            one.sha256 = d.sha256;
+            one.sizes = d.sizes;
+            if (facts.track1_bytes != 0 && !one.sizes.empty() &&
+                size_in_identity(one, facts.track1_bytes) &&
+                digest_matches_identity(one, facts.crc32, facts.md5, facts.sha1, facts.sha256,
+                                        nullptr))
+                return true;
+        }
+        return refuse("track 1 (" + std::to_string(facts.track1_bytes) +
+                      " bytes) is not one of " + title.id + "'s discs");
+    }
     if (facts.track1_bytes == 0 || title.rom_identity.sizes.empty() ||
         !size_in_identity(title.rom_identity, facts.track1_bytes))
         return refuse("track 1 is " + std::to_string(facts.track1_bytes) +
