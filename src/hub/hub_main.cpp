@@ -188,6 +188,7 @@ const char* platform_display_name(const std::string& slug) {
     if (slug.empty()) return "Library";
     if (slug == "psx" || slug == "ps1" || slug == "ps") return "PlayStation";
     if (slug == "snes") return "Super Nintendo";
+    if (slug == "nes") return "NES";
     if (slug == "gba") return "Game Boy Advance";
     if (slug == "n64") return "Nintendo 64";
     if (slug == "genesis" || slug == "md" || slug == "megadrive") return "Genesis / Mega Drive";
@@ -3189,6 +3190,21 @@ void draw_nav_drawer(HubModel& hub, const Theme& th, float t) {
         close_nav_drawer(hub);
 }
 
+// The platforms the catalog has titles for, sorted by display name: the systems
+// the launcher supports, offered wherever a system is picked.
+std::vector<std::string> catalog_platforms(const HubModel& hub) {
+    std::vector<std::string> plats;
+    std::unordered_set<std::string> seen;
+    for (const auto& t : hub.catalog.titles) {
+        if (t.platform.empty() || !seen.insert(t.platform).second) continue;
+        plats.push_back(t.platform);
+    }
+    std::sort(plats.begin(), plats.end(), [](const std::string& a, const std::string& b) {
+        return std::string(platform_display_name(a)) < std::string(platform_display_name(b));
+    });
+    return plats;
+}
+
 // Add/Scan Files, as a page rather than a modal: two cards side by side in the
 // same frame the settings pages use, so importing a ROM and kicking off a scan
 // are things you do *in* the hub instead of through a dialog stacked over it.
@@ -3211,17 +3227,7 @@ void draw_library_panel(HubModel& hub, const Theme& th, SDL_Window* window) {
         file_busy = hub.file_pick_busy;
     }
 
-    std::vector<std::string> plats;
-    {
-        std::unordered_set<std::string> seen;
-        for (const auto& t : hub.catalog.titles) {
-            if (t.platform.empty() || !seen.insert(t.platform).second) continue;
-            plats.push_back(t.platform);
-        }
-        std::sort(plats.begin(), plats.end(), [](const std::string& a, const std::string& b) {
-            return std::string(platform_display_name(a)) < std::string(platform_display_name(b));
-        });
-    }
+    const std::vector<std::string> plats = catalog_platforms(hub);
     if (!hub.library_import_platform.empty() &&
         std::find(plats.begin(), plats.end(), hub.library_import_platform) == plats.end())
         hub.library_import_platform.clear();
@@ -15028,7 +15034,6 @@ void draw_system_folder_rows(HubModel& hub, SDL_Window* window, const retcomm::h
     using retcomm::hub::SystemFolderRow;
     auto& st = hub.settings;
     auto& sf = st.system_folders;
-    static char plat_buf[64];
     static char path_buf[2048];
     static bool path_active = false;
     int remove_id = 0;
@@ -15054,18 +15059,33 @@ void draw_system_folder_rows(HubModel& hub, SDL_Window* window, const retcomm::h
             ImGui::PopStyleVar(2);
             ImGui::PopStyleColor(2);
             if (open) {
-                if (ImGui::IsWindowAppearing()) {
-                    copy_buf(plat_buf, sizeof plat_buf, row.platform);
-                    path_active = false;
-                }
+                if (ImGui::IsWindowAppearing()) path_active = false;
                 // A picker answer lands in the row; show it unless the field is being typed in.
                 if (!path_active) copy_buf(path_buf, sizeof path_buf, row.path);
-                ImGui::TextUnformatted("System (catalog platform, for example psx)");
+                ImGui::TextUnformatted("System");
                 ImGui::SetNextItemWidth(-1.f);
-                if (hub_input_text("##plat", plat_buf, sizeof plat_buf)) {
-                    row.platform = plat_buf;
-                    sf.edited = true;
-                    st.dirty = true;
+                // The systems the launcher supports; a value set before (by hand or in
+                // the config file) stays listed so opening the dialog never loses it.
+                std::vector<std::string> plats = catalog_platforms(hub);
+                if (!row.platform.empty() && std::find(plats.begin(), plats.end(), row.platform) == plats.end())
+                    plats.insert(plats.begin(), row.platform);
+                auto shown = [](const std::string& p) {
+                    const std::string name = platform_display_name(p);
+                    return name == p ? p : name + "  (" + p + ")";
+                };
+                const std::string preview = row.platform.empty() ? std::string("Choose a system") : shown(row.platform);
+                if (ImGui::BeginCombo("##plat", preview.c_str())) {
+                    for (const auto& p : plats) {
+                        const bool sel = row.platform == p;
+                        const std::string item = shown(p);
+                        if (ImGui::Selectable(item.c_str(), sel) && !sel) {
+                            row.platform = p;
+                            sf.edited = true;
+                            st.dirty = true;
+                        }
+                        if (sel) ImGui::SetItemDefaultFocus();
+                    }
+                    ImGui::EndCombo();
                 }
                 ImGui::TextUnformatted(row.bios ? "BIOS folder" : "Game folder");
                 ImGui::SetNextItemWidth(-1.f);
@@ -15737,17 +15757,7 @@ void draw_shell_add_files(HubModel& hub, const Theme& th, SDL_Window* window, co
         std::lock_guard<std::mutex> lock(hub.file_pick_mu);
         file_busy = hub.file_pick_busy;
     }
-    std::vector<std::string> plats;
-    {
-        std::unordered_set<std::string> seen;
-        for (const auto& t : hub.catalog.titles) {
-            if (t.platform.empty() || !seen.insert(t.platform).second) continue;
-            plats.push_back(t.platform);
-        }
-        std::sort(plats.begin(), plats.end(), [](const std::string& a, const std::string& b) {
-            return std::string(platform_display_name(a)) < std::string(platform_display_name(b));
-        });
-    }
+    const std::vector<std::string> plats = catalog_platforms(hub);
     if (!hub.library_import_platform.empty() &&
         std::find(plats.begin(), plats.end(), hub.library_import_platform) == plats.end())
         hub.library_import_platform.clear();
