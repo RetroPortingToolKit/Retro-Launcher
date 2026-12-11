@@ -294,8 +294,38 @@ void test_verifier() {
           "verifier: not psx");
     u = t;
     u.rom_identity.discs.resize(2);
-    check(!verify_psx_chd(ok, u, &why) && why.find("multi-disc") != std::string::npos,
-          "verifier: multi-disc");
+    check(!verify_psx_chd(ok, u, &why) && why.find("single-track") != std::string::npos,
+          "verifier: multi-disc with discs not listed single-track");
+    // A set whose discs are all single-track: the CHD binds to its own disc.
+    u = t;
+    u.rom_identity.discs.resize(2);
+    for (int i = 0; i < 2; ++i) {
+        u.rom_identity.discs[i].index = i + 1;
+        u.rom_identity.discs[i].track_counts = {1};
+    }
+    u.rom_identity.discs[0].crc32 = {"00000000"};
+    u.rom_identity.discs[0].sizes = {a.bytes + 2352};
+    u.rom_identity.discs[1].crc32 = {a.crc32};
+    u.rom_identity.discs[1].sizes = {a.bytes};
+    check(verify_psx_chd(ok, u, &why), "verifier: set, accepts disc 2's own facts: " + why);
+    Title v = u;
+    v.rom_identity.discs[1].sizes = {a.bytes + 2352};
+    check(!verify_psx_chd(ok, v, &why) && why.find("discs") != std::string::npos,
+          "verifier: set, the digests match disc 2 but the size does not");
+    v = u;
+    v.rom_identity.discs[1].crc32 = {"00000000"};
+    v.rom_identity.discs[0].sizes = {a.bytes};
+    v.rom_identity.discs[0].crc32 = {"00000000"};
+    check(!verify_psx_chd(ok, v, &why), "verifier: set, no disc has these digests");
+    v = u;
+    v.rom_identity.discs[0].crc32 = {a.crc32};
+    v.rom_identity.discs[1].crc32 = {"00000000"};
+    check(!verify_psx_chd(ok, v, &why),
+          "verifier: set, the size is disc 2's and the digests disc 1's");
+    v = u;
+    v.rom_identity.discs[0].track_counts = {2};
+    check(!verify_psx_chd(ok, v, &why) && why.find("disc 1") != std::string::npos,
+          "verifier: set, one disc is multi-track");
     for (const std::vector<int>& counts :
          {std::vector<int>{}, std::vector<int>{2}, std::vector<int>{1, 2}}) {
         u = t;
