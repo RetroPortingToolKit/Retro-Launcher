@@ -275,27 +275,41 @@ PsxChdFacts psx_chd_facts(const RomFile& f) {
     return PsxChdFacts{f.track_count, f.decoded_size, f.crc32, f.md5, f.sha1, f.sha256};
 }
 
+namespace {
+
+bool track_count_listed(const std::vector<int>& counts, int n) {
+    return std::find(counts.begin(), counts.end(), n) != counts.end();
+}
+
+std::string track_counts_text(const std::vector<int>& counts) {
+    std::string s;
+    for (size_t i = 0; i < counts.size(); ++i) {
+        if (i) s += " or ";
+        s += std::to_string(counts[i]);
+    }
+    return s;
+}
+
+} // namespace
+
 bool psx_chd_title_eligible(const Title& title, std::string* why) {
     auto refuse = [&](const std::string& reason) {
         if (why) *why = reason;
         return false;
     };
     if (title.platform != "psx") return refuse(title.id + " is not a psx title");
-    // A multi-disc title takes a CHD when every one of its discs is listed as
-    // single-track; verify_psx_chd then binds the CHD to one disc.
+    // The CHD's track count is checked against the listed counts, so a title
+    // (or each disc of a set) must list them: an unlisted count proves nothing.
     if (!title.rom_identity.discs.empty()) {
         for (const auto& d : title.rom_identity.discs) {
-            if (d.track_counts.size() != 1 || d.track_counts.front() != 1)
+            if (d.track_counts.empty())
                 return refuse(title.id + " disc " + std::to_string(d.index) +
-                              " is not listed as single-track; a CHD stands in for "
-                              "single-track discs only");
+                              " lists no track count; a CHD needs one to match");
         }
         return true;
     }
-    const auto& counts = title.rom_identity.track_counts;
-    if (counts.size() != 1 || counts.front() != 1)
-        return refuse(title.id + " is not listed as single-track; a CHD stands in for "
-                                 "single-track titles only");
+    if (title.rom_identity.track_counts.empty())
+        return refuse(title.id + " lists no track count; a CHD needs one to match");
     return true;
 }
 
@@ -305,12 +319,10 @@ bool verify_psx_chd(const PsxChdFacts& facts, const Title& title, std::string* w
         if (why) *why = reason;
         return false;
     };
-    if (facts.track_count != 1)
-        return refuse("the CHD has " + std::to_string(facts.track_count) + " tracks, " +
-                      title.id + " has 1");
-    // Multi-disc: the size and the digests must both be one disc's own.
+    // Multi-disc: the track count, size and digests must all be one disc's own.
     if (!title.rom_identity.discs.empty()) {
         for (const auto& d : title.rom_identity.discs) {
+            if (!track_count_listed(d.track_counts, facts.track_count)) continue;
             RomIdentity one;
             one.crc32 = d.crc32;
             one.md5 = d.md5;
@@ -323,9 +335,13 @@ bool verify_psx_chd(const PsxChdFacts& facts, const Title& title, std::string* w
                                         nullptr))
                 return true;
         }
-        return refuse("track 1 (" + std::to_string(facts.track1_bytes) +
-                      " bytes) is not one of " + title.id + "'s discs");
+        return refuse("the CHD (" + std::to_string(facts.track_count) + " tracks, track 1 " +
+                      std::to_string(facts.track1_bytes) + " bytes) is not one of " +
+                      title.id + "'s discs");
     }
+    if (!track_count_listed(title.rom_identity.track_counts, facts.track_count))
+        return refuse("the CHD has " + std::to_string(facts.track_count) + " tracks, " +
+                      title.id + " has " + track_counts_text(title.rom_identity.track_counts));
     if (facts.track1_bytes == 0 || title.rom_identity.sizes.empty() ||
         !size_in_identity(title.rom_identity, facts.track1_bytes))
         return refuse("track 1 is " + std::to_string(facts.track1_bytes) +

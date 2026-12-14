@@ -46,8 +46,9 @@ struct PsxChdFacts {
 PsxChdFacts psx_chd_facts(const LibraryFile& f);
 PsxChdFacts psx_chd_facts(const RomFile& f);
 
-// Rollout rule: CHD stands in only for a single-disc, single-track psx title
-// (no discs[], track_counts exactly [1]). False sets *why.
+// A psx title may take a CHD when it lists its track counts (track_counts, or
+// every discs[] entry's). The CHD's own track count must then be one of them;
+// verify_psx_chd checks that. False sets *why.
 bool psx_chd_title_eligible(const Title& title, std::string* why = nullptr);
 
 // The only way a .chd gets a title: platform psx, the rollout rule, one track,

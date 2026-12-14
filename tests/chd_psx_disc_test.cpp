@@ -3,8 +3,9 @@
 // and a catalog built in code.
 //
 //   - scan, merge and rematch bind a .chd only through verify_psx_chd;
-//   - the rollout rule, the G7 case (a multi-track title that lists the same
-//     digests), a cue preferred over a CHD, an unknown digest, a replaced file
+//   - the track-count rule (a CHD of N tracks binds only to a title that lists
+//     N), the G7 case (a one-track CHD and a two-track title with the same
+//     digests), a two-track CHD, a cue preferred over a CHD, an unknown digest, a replaced file
 //     (contract item 7), the cache, and the direct bind's refusal;
 //   - Play's media path accepts a psx .chd;
 //   - the build's work-tree lock, the CHD disc attempt and its recovery.
@@ -249,11 +250,42 @@ void test_scan(const fs::path& tmp) {
         const ScanResult r = lib.scan(cat);
         const LibraryFile* f = lib.row(chd);
         check(f && f->title_id.empty(), "G7: the chd is not bound to the multi-track title");
-        check(has_error(r, "CHD not used") && has_error(r, "single-track"),
-              "G7: the scan log names the rollout rule");
+        check(has_error(r, "CHD not used") && has_error(r, "does not list"),
+              "G7: the scan log names the track-count rule");
         check(lib.index.find_title("title-multi") != nullptr &&
                   is_cue(lib.index.preferred_rom("title-multi")),
               "G7: the cue stays bound");
+    }
+
+    // A two-track CHD binds to a title that lists two tracks and its track 1
+    // digests, and not to the same digests listed as one track.
+    {
+        Library lib(tmp / "lib4b");
+        const fs::path chd = lib.psx / "Two Tracks.chd";
+        place("two_track.chd", chd);
+        const Fixture two = good("two_track.chd");
+        Title t = psx_title("title-two", two);
+        t.rom_identity.track_counts = {2};
+        t.rom_identity.require_cue = true;
+        Catalog cat;
+        cat.titles.push_back(t);
+        lib.scan(cat);
+        const LibraryFile* f = lib.row(chd);
+        check(f && f->title_id == "title-two" && f->track_count == 2,
+              "multi-track: the two-track chd binds to the two-track title");
+        check(canon(lib.index.preferred_rom("title-two")) == canon(chd),
+              "multi-track: Play gets the chd");
+
+        Library lib1(tmp / "lib4c");
+        const fs::path chd1 = lib1.psx / "Two Tracks.chd";
+        place("two_track.chd", chd1);
+        Title one = psx_title("title-one", two);
+        Catalog cat1;
+        cat1.titles.push_back(one);
+        const ScanResult r1 = lib1.scan(cat1);
+        const LibraryFile* f1 = lib1.row(chd1);
+        check(f1 && f1->title_id.empty(), "multi-track: not bound to a one-track listing");
+        check(has_error(r1, "2 tracks"), "multi-track: the scan log names the count");
     }
 
     // A cue/bin and a CHD of the same title: the cue is preferred and the CHD
@@ -294,8 +326,8 @@ void test_verifier() {
           "verifier: not psx");
     u = t;
     u.rom_identity.discs.resize(2);
-    check(!verify_psx_chd(ok, u, &why) && why.find("single-track") != std::string::npos,
-          "verifier: multi-disc with discs not listed single-track");
+    check(!verify_psx_chd(ok, u, &why) && why.find("no track count") != std::string::npos,
+          "verifier: multi-disc with discs that list no track count");
     // A set whose discs are all single-track: the CHD binds to its own disc.
     u = t;
     u.rom_identity.discs.resize(2);
@@ -323,20 +355,32 @@ void test_verifier() {
     check(!verify_psx_chd(ok, v, &why),
           "verifier: set, the size is disc 2's and the digests disc 1's");
     v = u;
+    v.rom_identity.discs[1].track_counts = {2};
+    check(!verify_psx_chd(ok, v, &why) && why.find("discs") != std::string::npos,
+          "verifier: set, the matching disc lists another track count");
+    v = u;
     v.rom_identity.discs[0].track_counts = {2};
-    check(!verify_psx_chd(ok, v, &why) && why.find("disc 1") != std::string::npos,
-          "verifier: set, one disc is multi-track");
-    for (const std::vector<int>& counts :
-         {std::vector<int>{}, std::vector<int>{2}, std::vector<int>{1, 2}}) {
-        u = t;
-        u.rom_identity.track_counts = counts;
-        check(!verify_psx_chd(ok, u, &why) && why.find("single-track") != std::string::npos,
-              "verifier: track_counts not [1]");
-    }
+    check(verify_psx_chd(ok, v, &why),
+          "verifier: set, another disc being multi-track does not matter: " + why);
+    u = t;
+    u.rom_identity.track_counts = {};
+    check(!verify_psx_chd(ok, u, &why) && why.find("no track count") != std::string::npos,
+          "verifier: no track_counts listed");
+    u = t;
+    u.rom_identity.track_counts = {2};
+    check(!verify_psx_chd(ok, u, &why) && why.find("has 2") != std::string::npos,
+          "verifier: one-track chd, title lists 2");
+    u = t;
+    u.rom_identity.track_counts = {1, 2};
+    check(verify_psx_chd(ok, u, &why), "verifier: one of the listed counts: " + why);
     PsxChdFacts f = ok;
     f.track_count = 2;
     check(!verify_psx_chd(f, t, &why) && why.find("2 tracks") != std::string::npos,
-          "verifier: a two-track chd");
+          "verifier: a two-track chd, title lists 1");
+    u = t;
+    u.rom_identity.track_counts = {3};
+    f.track_count = 3;
+    check(verify_psx_chd(f, u, &why), "verifier: a three-track chd, title lists 3: " + why);
     f = ok;
     f.track1_bytes += 2352;
     check(!verify_psx_chd(f, t, &why) && why.find("bytes") != std::string::npos,

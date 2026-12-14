@@ -444,10 +444,20 @@ void scan_chd_candidates(const std::vector<fs::path>& chds, const std::string& p
                 if (why.empty()) why = w;
                 continue;
             }
-            if (info.tracks.size() != 1) {
+            // The track count must be one the title (or one of its discs) lists.
+            const int n = static_cast<int>(info.tracks.size());
+            bool count_ok = std::find(t->rom_identity.track_counts.begin(),
+                                      t->rom_identity.track_counts.end(),
+                                      n) != t->rom_identity.track_counts.end();
+            for (const auto& d : t->rom_identity.discs) {
+                if (std::find(d.track_counts.begin(), d.track_counts.end(), n) !=
+                    d.track_counts.end())
+                    count_ok = true;
+            }
+            if (!count_ok) {
                 if (why.empty())
-                    why = "the CHD has " + std::to_string(info.tracks.size()) + " tracks, " +
-                          t->id + " has 1";
+                    why = "the CHD has " + std::to_string(n) + " tracks, which " + t->id +
+                          " does not list";
                 continue;
             }
             eligible.push_back(t);
