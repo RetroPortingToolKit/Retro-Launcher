@@ -102,8 +102,8 @@ outside its own folder.
 4. Join: file hash ∈ title identity → **ready** / **installable**. Prefer `.cue`
    / cart dumps for launch staging. Hashed `.bin` dumps promote a companion
    `.cue` (same stem or `FILE` reference). `.iso` is rejected for PSX (cannot
-   reliably expand to multi-track Redump). A PSX `.chd` is accepted for a
-   single-disc, single-track title only, under the CHD identity contract in
+   reliably expand to multi-track Redump). A PSX `.chd` is accepted when its track
+   count is one the title lists, under the CHD identity contract in
    [CATALOG.md](CATALOG.md#chd-discs-psx): the scan decodes track 1
    (`src/library/chd_reader.cpp`, vendored libchdr) and `verify_psx_chd` is the
    only way the file gets a title. A `.cue` of the same title is preferred.
